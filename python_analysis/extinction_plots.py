@@ -388,8 +388,9 @@ def plot_1d_histogram(
             label = f"Sample Peaks ({sample_period:.1f} ns)" if j == 0 else None
             axis.axvline(x, color='red', linestyle='dotted', alpha=0.5, linewidth=2, label=label)
 
-    # reorder?
-    histogram_data = [histogram_data[0], histogram_data[2], histogram_data[1]]
+    # # reorder?
+    # if len(histogram_data) == 3:
+    #     histogram_data = [histogram_data[0], histogram_data[2], histogram_data[1]]
 
     # plot data
     for i, data in enumerate(histogram_data):
@@ -576,6 +577,7 @@ def plot_normalized_histogram(
         show_peak_average_text: bool = False,
         histtype: Any = 'stepfilled',
         draw_edgecolor: bool = False,
+        edgecolor_linewidth: float = 0.8,
 ):
     """Plot all three normalized delta trains together as histograms with normalized amplitudes"""
     if isinstance(symlog, bool) and symlog:
@@ -599,8 +601,6 @@ def plot_normalized_histogram(
     max_x = max(train.max() for train in normalized_delta_trains)
     min_peak = None
 
-    # reorder?
-    normalized_delta_trains = [normalized_delta_trains[0], normalized_delta_trains[2], normalized_delta_trains[1]]
     for j, train in enumerate(normalized_delta_trains):
         print(f"\n\nPlotting histogram for Channel {j + 1} with {len(train)} counts, ")
         color = colors[j % len(colors)] if colors else None
@@ -713,8 +713,8 @@ def plot_normalized_histogram(
                 color=color,
                 histtype="step",
                 edgecolor=color,
-                linewidth=0.8,
-                alpha=0.5,
+                linewidth=edgecolor_linewidth,
+                alpha=1,
             )
 
     if fit_bimodal:

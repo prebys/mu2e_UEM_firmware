@@ -698,11 +698,11 @@ class PeakHeight:
                    height=value_event.height)
 
     def __repr__(self):
+        voltage = convert_voltage(self.height, 3, config.integer_mode) if self.height is not None else "N/A"
         return (f"<Peak #{self.channel.event_num_string} pos={self.position}, "
                 f"time={self.time_ns} ns, "
                 f"height={self.height} "
-                f"({convert_voltage(self.height, 3, config.integer_mode)
-                if self.height is not None else 'N/A'} V)>")
+                f"({voltage} V)>")
 
 
 hex_check_state = {}  # hex_check.py will put hex_check in here as hex_check_state["hex_check"]
