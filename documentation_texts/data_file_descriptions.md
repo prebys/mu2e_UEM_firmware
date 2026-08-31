@@ -58,3 +58,32 @@ Splitting data file into parts.
   - Events 1-914 (137103-248503), Mar 4 18:40 - Mar 5 7:39
 - `data_20260303_134443_2026.03.05_10.05.49.dat`
   - Events 1-619 (255503-382803), Mar 5 10:05 - Mar 6 13:22
+
+------------
+
+### Quick scan of newly copied February 2026 / July 2025 files
+
+Brief counts saved in `python_analysis/exports/data_202602_count_summary.csv` and
+`python_analysis/exports/data_202602_header_and_count_summary.md`.
+
+All February 2026 files checked here have `Raw Data Length: 0`, so they are peak-only
+files, not raw-waveform files.
+
+- `data_20260226_130620.dat`: largest February candidate; 175 decoded events,
+  14,830 subevents, 1,001,720 peak heights, 996,261 peak areas.
+- `data_20260216_161012.dat`: already described above; 81 decoded events,
+  538,963 peak heights, 533,819 peak areas.
+- `data_20260227_135023.dat`: 49 decoded events; 399,462 peak heights and
+  399,462 peak areas, mostly channels 1/2. Earlier note says it may just be noise.
+- `data_20260216_105339.dat`: 42 decoded events; 263,954 peak heights and
+  247,582 peak areas. Current parser reports some malformed area payload lengths.
+- `data_20260216_121109.dat`: 30 decoded events; 214,105 peak heights and
+  196,243 peak areas. Current parser reports some malformed area payload lengths.
+- `data_20260203_101900.dat`: 79 decoded events; 15,613 peak heights but only
+  294 peak areas, mostly channel 4.
+- `data_20250708_200524.dat`: v21 raw-data file; headers say 15 subevents,
+  `Raw Data Length: 100`, threshold `-200`, 84 peak-height words and 252 peak-area
+  words expected. Manual marker count found 23 regex events / 44 logical events,
+  442 subevents, about 353k raw samples, 11,636 peak heights, and 6,901 peak areas.
+  The strict raw parser stops on a few byte-short raw channel payloads, so treat this
+  as a useful raw-data candidate but not a perfectly clean file.
