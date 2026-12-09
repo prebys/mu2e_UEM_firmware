@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Build the selected UEM design in a new directory outside a Git checkout."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import subprocess
+import sys
+from xml.etree import ElementTree as ET
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+SRC = ROOT / "vivado_project/src"
+BASE = "9daea7137366003c9f9bd4136867401667621ca6"
+JESD = "jesd204_phy_1"
+TOP = "top_fmc228_pcie"
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def rows():
+    for line in (HERE / "inputs.tsv").read_text().splitlines():
+        yield line.split("\t")
+
+
+def prepare(out, retain):
+    out.mkdir(parents=True, exist_ok=False)
+    print(f"Results in {out}", flush=True)
+    originals = out / "reports/original"
+    originals.mkdir(parents=True)
+    for role, _, rel, sha in rows():
+        dest = out / "src" / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(SRC / rel, dest)
+        if digest(dest) != sha:
+            raise ValueError(f"input checksum differs from frozen selection: {rel}")
+        if role == "ip":
+            shutil.copyfile(dest, originals / dest.name)
+    oracle = runpy.run_path(str(ROOT / "tests/baseline/contracts/check.py"))
+    required = {name: sorted(fields) for name, (_, fields) in oracle["IPS"].items()}
+    required["gig_ethernet_pcs_pma_0"].extend(["RxGmiiClkSrc", "SupportLevel"])
+    (originals / "required.json").write_text(json.dumps(required, indent=2) + "\n")
+    if retain:
+        # Only this named core may use prior output products. Read the tracked tree
+        # from the baseline commit so untracked files and newer DCPs cannot enter.
+        prefix = f"vivado_project/src/ip/{JESD}/"
+        files = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", BASE, "--", prefix],
+                                        cwd=ROOT, text=True).splitlines()
+        if not files:
+            raise ValueError(f"missing baseline Git tree {BASE}:{prefix}")
+        receipt = []
+        for name in files:
+            dest = out / "src/ip" / JESD / name.removeprefix(prefix)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(subprocess.check_output(["git", "show", f"{BASE}:{name}"], cwd=ROOT))
+            receipt.append(f"{digest(dest)}  {name}")
+        (out / "reports/retained-jesd.sha256").write_text("\n".join(receipt) + "\n")
+    for filename in ("inputs.tsv", "build.tcl", "audit_ip.py"):
+        shutil.copyfile(HERE / filename, out / filename)
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    (out / "build-input.txt").write_text(f"checkout {revision}\ninput baseline {BASE}\n"
+                                         f"JESD mode {'retained' if retain else 'native'}\n")
+    print("Staged 66 direct inputs. JESD mode:", "retained" if retain else "native", flush=True)
+
+
+def check_mmi(path):
+    tree = ET.parse(path)
+    procs = tree.findall(".//Processor")
+    if len(procs) != 1 or procs[0].get("InstPath", "").lower() != "mcs_imp/u0/microblaze_i":
+        raise ValueError("routed memory map does not identify the scoped monitor processor")
+    if procs[0].get("Endianness", "").lower() != "little" or not any(
+        int(s.get("Begin"), 0) == 0 and int(s.get("End"), 0) == 131071
+        and s.findall(".//BitLane[@Placement]") for s in procs[0].findall("AddressSpace")
+    ):
+        raise ValueError("missing little-endian 128 KiB placed BRAM map")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("output", type=Path, help="new build directory")
+    ap.add_argument("--prepare-only", action="store_true", help="stage and hash the build inputs")
+    ap.add_argument("--retain-jesd", action="store_true",
+                    help="explicitly use UEM's baseline JESD v3.1 products for this build")
+    args = ap.parse_args()
+    out = args.output.resolve()
+    if any((p / ".git").exists() for p in (out, *out.parents)):
+        ap.error("choose a new output directory outside any checkout")
+    prepare(out, args.retain_jesd)
+    if args.prepare_only:
+        return 0
+
+    exe = shutil.which(os.environ.get("VIVADO", "vivado"))
+    if not exe:
+        print("GAP: Vivado 2025.2 unavailable. Prepared inputs only.")
+        return 77
+    exe = str(Path(exe).absolute())
+    info = subprocess.check_output([exe, "-version"], cwd=out, text=True)
+    (out / "reports/vivado-version.txt").write_text(info)
+    if not re.search(r"\bVivado v2025\.2(?=\s|$)", info):
+        print("GAP: expected Vivado 2025.2, found", info.splitlines()[0])
+        return 77
+    subprocess.run([exe, "-mode", "batch", "-source", "build.tcl", "-tclargs", sys.executable,
+                    "retained" if args.retain_jesd else "native"], cwd=out, check=True)
+    reports = out / "reports"
+    result = out / "project/uem.runs/impl_1" / f"{TOP}.bit"
+    if not (reports / "bitstream-complete").is_file() or not result.is_file() or not result.stat().st_size:
+        raise ValueError("no fresh bitstream completion receipt")
+    products = sorted(p for p in out.rglob("*") if p.suffix.lower() in (".xci", ".dcp", ".bit", ".mmi")
+                      and not p.is_relative_to(reports / "original") and p.is_file())
+    (reports / "products.sha256").write_text("".join(f"{digest(p)}  {p.relative_to(out)}\n" for p in products))
+    check_mmi(reports / "monitor.mmi")
+    timing_metrics = runpy.run_path(str(ROOT / "tests/baseline/archive.py"))["timing_metrics"]
+    metrics = timing_metrics((reports / "timing.rpt").read_text())
+    summary = f"{digest(result)}  {result.relative_to(out)}\n{metrics}\n"
+    (reports / "bitstream-result.txt").write_text(summary)
+    print(summary)
+    if min(metrics.values()) < 0:
+        raise ValueError("routed design violates timing; inspect reports/timing.rpt")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"Build failed: {exc}")
