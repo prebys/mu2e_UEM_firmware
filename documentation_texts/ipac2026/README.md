@@ -17,9 +17,18 @@ Each link opens the original PNG included in the public TeX source archive at it
 
 The paper text and figures below come from the arXiv submission, with formatting adapted for GitHub. The figure files are unchanged. For reuse, credit the authors, paper title, JACoW Publishing, and DOI above under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). For the Recycler measurement and simulation in Figure 6, also cite [Keegan Harrig’s 2024 dissertation](https://escholarship.org/uc/item/0qt0390p).
 
-## Poster figures
+## Poster figure downloads
 
-The [full-spill timing histogram (PNG)](figures/full_histogram_log.png?raw=true) is the original image used in the MOP6370 poster. The poster also uses the same folded timing histogram and threefold coincidence plot available above as Figures 4 and 5.
+These are the source PNGs used in the MOP6370 poster. Figures 3–5 above are also used in the poster. See the [poster figures and technical notes](#poster-figures-and-technical-notes) below for captions and analysis details.
+
+| Poster panel | Original file |
+| --- | --- |
+| Delivery Ring and the M3 and M4 beamlines | [PNG](figures/delivery_ring_m3_m4.png?raw=true) |
+| Quartz Cherenkov radiator | [PNG](figures/quartz_radiator.png?raw=true) |
+| Three-detector mounting stand | [PNG](figures/three_pmt_mount.png?raw=true) |
+| Full-spill peak-time histogram | [PNG](figures/full_histogram_log.png?raw=true) |
+| Recycler RF voltage ramps | [PNG](figures/recycler_rf_voltage_ramps.png?raw=true) |
+| Recycler rebunching | [2019 measurement PNG](figures/recycler_rebunching_measurement.png?raw=true) · [BLonD simulation PNG](figures/recycler_blond_rebunching.png?raw=true) |
 
 ## Abstract
 
@@ -144,6 +153,35 @@ This work was supported by the U.S. Department of Energy, Office of Science, Off
 3. <a id="reference-3"></a>R. Hensley, E. Prebys, and A. Gaponenko, *Calculating Beam Extinction in a Pulsed Proton Beam Using FPGA-Based Peak Detection*, Proc. NAPAC’25, pp. 127–130. [Paper PDF](https://proceedings.jacow.org/napac2025/pdf/MOP037.pdf)
 4. <a id="reference-4"></a>K. Harrig, *Longitudinal Beam Structure Simulations with Impedance Studies and Ferrite Characterization for the Mu2e Experiment*, Ph.D. thesis, University of California, Davis, 2024. [Dissertation](https://escholarship.org/uc/item/0qt0390p)
 
-## Firmware and analysis
+## Poster figures and technical notes
 
-The firmware and offline analysis live in this repository. Start with the [Vivado project](../../vivado_project/) for FPGA peak detection and the [Python analysis directory](../../python_analysis/) for decoding and plotting peak records. The [NAPAC 2025 paper](https://proceedings.jacow.org/napac2025/pdf/MOP037.pdf) describes how we reconstruct the Delivery Ring timing from the FPGA peak records.
+### Beam delivery and detector hardware
+
+Protons enter the Delivery Ring from the Recycler through M3. Resonant extraction sends a small part of the circulating bunch down M4 on each turn. The upstream measurement samples scattered particles in the M4 beamline. The AC dipole and collimators provide additional suppression of out-of-time beam on the way to the production target, where the extinction requirement is $10^{-10}$. [Mu2e Technical Design Report](https://arxiv.org/abs/1501.05241) · [Out-of-Time Beam Extinction in the Mu2e Experiment](https://doi.org/10.18429/JACoW-IPAC2015-THPF121)
+
+![The Delivery Ring between the incoming M3 line and the outgoing M4 line, with the AC dipoles and collimators marked](figures/delivery_ring_m3_m4.png)
+
+The monitor uses three 25 mm quartz radiators coupled to Hamamatsu R7056 photomultiplier tubes. The AD9234 digitizes each PMT signal at 1 GSPS with 12-bit resolution. The FPGA finds peaks in real time and sends timing, height, and area records over Ethernet for offline analysis. [IPAC 2025 detector and FPGA paper](https://proceedings.jacow.org/ipac2025/pdf/THPM091.pdf) · [FPGA peak finder](../../vivado_project/src/hdl/peakfinding.vhd) · [Event format](../../python_analysis/event_types_metadata.md)
+
+<img src="figures/quartz_radiator.png" width="190" alt="25 mm quartz Cherenkov radiator">
+<img src="figures/three_pmt_mount.png" width="190" alt="Stand holding the three photomultiplier assemblies in a row">
+
+### From the spill histogram to the folded profile
+
+The full-spill histogram counts FPGA peaks by time within the spill. The zoomed view in Figure 3 resolves individual pulses. To make Figure 4, we estimate the turn period from the FFT, use the slope of the bunch center versus spill time to refine that period, and shift the folded times so the main bunch sits near zero. Across 25,440 turns, a period error of just 0.005 ns would accumulate to about 127 ns. [NAPAC 2025 timing method](https://proceedings.jacow.org/napac2025/pdf/MOP037.pdf) · [Python timing analysis](../../python_analysis/extinction_functions.py)
+
+![Log-scale full-spill histogram of detected peaks for the three UEM channels](figures/full_histogram_log.png)
+
+In Figure 5 each entry requires coincident peaks in all three detectors. The horizontal coordinate is the folded time relative to the main pulse. The vertical coordinate is the time within the spill. This view shows when in the spill the late population contributes. The poster marks a ±125 ns in-time counting window. The side peak near +388 ns falls outside that window, and the upstream counts describe the sampled beam in M4 before the full extinction system. [MOP6370 conference contribution](https://indico.jacow.org/event/95/contributions/13171/)
+
+### Recycler rebunching
+
+The ramp plot shows the 53 MHz voltage falling over about 5 ms before the 2.5 MHz voltage rises over about 85 ms. A 2.5 MHz bucket is 400 ns long. During the change in RF, particles can move toward the edge of the new bucket, and longitudinal space charge and machine impedance can change how much beam leaks into neighboring buckets. [K. Harrig et al., *Simulation of Bunch Formation for the Mu2e Experiment*, Fig. 5, JACoW Publishing](https://doi.org/10.18429/JACoW-IPAC2022-WEPOTK053)
+
+![Recycler RF voltage ramp with the 53 MHz system falling and the 2.5 MHz system rising](figures/recycler_rf_voltage_ramps.png)
+
+The first plot below shows the 2019 Recycler measurement. The faint traces on either side of Batch 2 are the side populations discussed in Harrig’s thesis. The second plot shows the BLonD simulation used on the poster, with the longitudinal distribution plotted turn by turn. These plots describe the beam in the Recycler. To connect them to the March 2026 UEM signal, we would need to establish which particles pass the Recycler extraction kicker and how they are captured in the Delivery Ring. [Keegan Harrig’s dissertation, Chapter 9](https://escholarship.org/uc/item/0qt0390p)
+
+![Recycler beam-study traces showing four main bunches per batch and side populations near Batch 2](figures/recycler_rebunching_measurement.png)
+
+![BLonD simulation of the longitudinal proton distribution throughout Recycler rebunching](figures/recycler_blond_rebunching.png)
