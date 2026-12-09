@@ -33,4 +33,18 @@ The local project branch `tests/uem-regression` holds the suite independently of
 
 Exit 1 indicates an unexpected failure. Exit 77 means the suite has a gap, partial check, or known failure. Compare individual check statuses. A passing trigger comparison includes the baseline's phase-dependent losses.
 
-For a vendor build, preserve the output directory after success or failure. Review the IP status, timing, utilization, clock interactions, CDC, DRC, route status, implementation log and bitstream digest together. The Tcl checks run status, regenerates managed IP products and requests post-route reports. Its first execution with licensed tools is outstanding.
+For a vendor build, preserve the output directory after success or failure. Review the IP status, timing, utilization, clock interactions, CDC, DRC, route status, implementation log and bitstream digest together. The Tcl checks run status, regenerates managed IP products and requests post-route reports. The [2016.2 build and warning review](VIVADO-2016.2.md) records the exact-project failure and the successful retry on mu2euem.
+
+## Compare build warnings
+
+Select one authoritative log per phase. Use the same phase labels for both builds. For example, use the top synthesis and implementation run logs, then add each out-of-context IP run under its own label when comparing IP builds. Avoid combining a wrapper log with the child log it reproduces.
+
+```sh
+python3 tests/baseline/vivado_warnings.py inventory --root "$project2016" \
+  synth="$synth2016/runme.log" impl="$impl2016/runme.log" > warnings-2016.json
+python3 tests/baseline/vivado_warnings.py inventory --root "$project2025" \
+  synth="$synth2025/runme.log" impl="$impl2025/runme.log" > warnings-2025.json
+python3 tests/baseline/vivado_warnings.py diff warnings-2016.json warnings-2025.json
+```
+
+Set each `--root` to the build prefix **as printed in that log**, choosing corresponding roots so the remaining source paths agree (e.g., `src/hdl/…`). The inventory keeps the phase, ID and text of each diagnostic's first line, including reported objects and source locations. It records counts by severity and a log line number for inspecting continuation text. The diff lists new, removed and changed entries. Compare completed phases and retain the original logs for context. Message limits in Vivado can cap the reported counts. A recurring warning still requires an engineering disposition.

@@ -25,6 +25,8 @@ Strict GHDL rejects the signal-derived elaboration constant at event_module.vhd:
 
 The design drives a single 1000BASE-X PCS/PMA lane. Its two JESD RX groups each use four lanes. SYSREF consumption and XDC endpoint coverage warrant routed and bench checks. [Contract details](contracts/README.md)
 
+The subsequent [Vivado 2016.2 build on mu2euem](VIVADO-2016.2.md) records the missing-hook failure, the successful scratch-project retry and measured routed results.
+
 ## Archival evidence
 
 The image at `0fe02fd:vivado_project/project_dir/mu2e_UEM_firmware.runs/impl_1/top_fmc228_pcie.bit` is 8,039,723 bytes. Its header identifies 2016.2, 7k420tffg1156 and 27 February 2026 at 16:46:34. SHA-256 is `29bba9d9f68d04996d6f99e5e1507075d7c67434c9a6517ca149e89ad60cacc7`. The March capture identifies v28.4 in a host-maintained header. The exact image digest used for that capture is unverified.
