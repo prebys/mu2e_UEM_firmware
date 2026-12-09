@@ -20,13 +20,22 @@ def decode(data):
     return Event(1, data)
 
 
+def area_wire_fields(area):
+    if hasattr(area, "full_integral_raw"):
+        full, partial = area.full_integral_raw, area.partial_integral_raw
+        assert (area.area_total, area.area_begin_to_max) == (full, partial), "peak-area aliases disagree with wire semantics"
+    else:
+        # The original decoder assigned word 2 to area_begin_to_max and word 3 to area_total.
+        full, partial = area.area_begin_to_max, area.area_total
+    return (area.max_peak, full, partial, area.time_trig_to_max, area.time_trig_to_begin, area.time_trig_to_end)
+
+
 def verify_peaks(subevent):
     rows = []
     for ch in subevent.channels:
         assert ch.channel_number == len(rows)+1 and ch.raw_data_length == 0
         heights = [(p.position, p.time_ns, p.height) for p in ch.peak_height_list]
-        areas = [(a.max_peak, a.area_begin_to_max, a.area_total, a.time_trig_to_max,
-                  a.time_trig_to_begin, a.time_trig_to_end) for a in ch.peak_area_list]
+        areas = [area_wire_fields(a) for a in ch.peak_area_list]
         expected_count = 0 if ch.channel_number == 4 else 80
         assert len(heights) == len(areas) == expected_count
         rows.append((heights, areas))
