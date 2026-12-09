@@ -18,11 +18,20 @@ Register references include trigger mask `cf00003c` and recognition counter `cf0
 
 Both checks are open. Run the 2016.2 reference twice from the same reset and setup sequence to establish repeatability, then apply that sequence to the 2025.2 candidate on the same board. Keep the full transcripts and raw captures from all runs.
 
-### Configuration readback
+### FPGA snapshots at four state transitions (proposed)
 
-While acquisition is idle, apply a fixed profile with distinct legal values for the trigger mask, prescale, delay, subevent limit, peak threshold and readout lengths. Repeat with a second profile that changes those fields so stale values are detectable. Compare each observed address and value against a table of expected readbacks, then compare the two images.
+Reserve a new, read-only region of the monitor's address space. Give each checkpoint a fixed slot. The FPGA captures internal buffer and control values once when it reaches that checkpoint and retains them through the rest of the run. An operator can then read all four with one `dump`, even if transmission lasted only a few clocks. Both test images need the same recorder RTL, address map and field definitions.
 
-The current FMC interface already exposes the settings in the monitor's address space. For example, `dump cf000040 16` reads the prescale, delay, raw length and subevent limit as four consecutive 32-bit words. The address is hex, the count is decimal bytes, and the monitor reads entire 16-byte rows. Use `peek` for individual words. Expect zero extension for the 8-bit trigger mask and 16-bit prescale. If the test uses a RAM snapshot, populate it from hardware readbacks and compare it with the direct reads. Use ADC SPI readback for converter settings and record live counters separately as deltas.
+| Slot | Capture point in a one-event test | Examples of values to compare |
+| --- | --- | --- |
+| 0 · Idle after loading | First defined idle cycle after FPGA startup, before the monitor writes acquisition settings. Capture automatically at startup. | Documented power-up values of buffer controls and idle flags in domains already clocked. |
+| 1 · Configured, waiting for stream on | On a setup-complete marker after the last profile write, while stream 0 is disabled and acquisition is idle. | Latched trigger mask, delay, subevent limit, peak threshold, readout lengths and stream-enable bit. |
+| 2 · Sending data | While stream 0 owns Ethernet TX, when its UDP transmitter takes the first event payload byte from the packet buffer. | Actual payload byte, latched packet length and a payload-valid indication. The first byte of the event header is `0xff`. |
+| 3 · Idle after sending | After GMII TX enable falls at the end of the test event's final Ethernet frame, the stream queue has drained and the event builder and transmitter have returned to idle. | Latched last event word (expected trailer `0xfcfcfcfc`), idle/queue flags and packet-loss delta. |
+
+Define the word offsets, field meanings and expected bits for each slot. Include a layout version and a valid bit per slot. Publish each valid bit only after its data are stable, and preserve the boot slot across routine setup resets. Capture multi-bit fields in their own clock domain and transfer the frozen record with a handshake. For slot 3, remember that the final frame was actually sent. An empty queue can also occur before the trigger or between packets.
+
+Use the same fixed stimulus and setup on every run. Compare each valid slot against its expected values, then compare the repeated 2016.2 dumps and the 2025.2 dump. A missing slot fails the checkpoint. Only assert bits with a defined value at that phase. An unwritten FIFO location has no meaningful expected sample. Verify the recorder with the same one-event simulation in both builds and cross-check the captured payload and trailer against the host capture.
 
 ### ADC pattern through the DAQ
 
