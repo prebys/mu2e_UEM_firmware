@@ -48,7 +48,15 @@ def prepare(out, retain):
             shutil.copyfile(dest, originals / dest.name)
     oracle = runpy.run_path(str(ROOT / "tests/baseline/contracts/check.py"))
     required = {name: sorted(fields) for name, (_, fields) in oracle["IPS"].items()}
-    required["gig_ethernet_pcs_pma_0"].extend(["RxGmiiClkSrc", "SupportLevel"])
+    required["gig_ethernet_pcs_pma_0"].extend(["RxGmiiClkSrc", "SupportLevel", "MaxDataRate"])
+    required[JESD].extend(["Rx_use_64b", "Tx_use_64b", "Rx_MasterChan", "Tx_MasterChan",
+                           "Axi_Lite", "SupportLevel", "TransceiverControl"])
+    required["microblaze_mcs_0"].extend(["FIT1_No_CLOCKS", "INTC_INTR_SIZE", "INTC_NUM_SYNC_FF",
+                                        "INTC_ASYNC_INTR", "INTC_LEVEL_EDGE", "INTC_POSITIVE"])
+    for name in ("fifo_generator_0", "peakhigh_fifo", "sumarea_fifo"):
+        required[name].extend(["synchronization_stages", "Valid_Sense", "Use_Dout_Reset",
+                               "Dout_Reset_Value", "Full_Flags_Reset_Value", "Use_Embedded_Registers",
+                               "Use_Extra_Logic", "Read_Data_Count", "Write_Data_Count"])
     (originals / "required.json").write_text(json.dumps(required, indent=2) + "\n")
     if retain:
         # Only this named core may use prior output products. Read the tracked tree
@@ -70,7 +78,8 @@ def prepare(out, retain):
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     (out / "build-input.txt").write_text(f"checkout {revision}\ninput baseline {BASE}\n"
                                          f"JESD mode {'retained' if retain else 'native'}\n")
-    print("Staged 66 direct inputs. JESD mode:", "retained" if retain else "native", flush=True)
+    print(f"Staged {sum(1 for _ in rows())} direct inputs. JESD mode:",
+          "retained" if retain else "native", flush=True)
 
 
 def check_mmi(path):

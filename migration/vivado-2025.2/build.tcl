@@ -102,8 +102,13 @@ proc build {python mode} {
         set ip [get_ips $name]
         if {$mode eq "retained" && $name eq "jesd204_phy_1"} {
             # Keep XCI and its scoped constraints together with its original OOC DCP.
-            set dcp [get_files -all -quiet [list $out/src/ip/$name/$name.dcp]]
-            if {[llength $dcp] != 1} { lappend failures "$name: archived DCP not recognized by Vivado" }
+            set xci [get_files -all [list [get_property IP_FILE $ip]]]
+            set products [get_files -all -quiet -of_objects $xci]
+            set retained_dcps {}
+            foreach f $products {
+                if {[file tail $f] eq "$name.dcp"} { lappend retained_dcps [get_property NAME $f] }
+            }
+            if {[llength $retained_dcps] != 1} { lappend failures "$name: expected one DCP attached to $xci" }
         } else {
             if {[catch {
                 if {[get_property IS_LOCKED $ip] || [llength [get_property UPGRADE_VERSIONS $ip]]} {
@@ -119,6 +124,9 @@ proc build {python mode} {
         }
         set ip [get_ips $name]
         set fp [open $reports/$name.tsv w]
+        if {$mode eq "retained" && $name eq "jesd204_phy_1"} {
+            puts $fp "RETAINED_DCP\t\"[string map [list {"} {""}] [lindex $retained_dcps 0]]\""
+        }
         foreach p [concat {IP_FILE IPDEF IS_LOCKED} [lsearch -all -inline -nocase -glob [list_property $ip] CONFIG.*]] {
             set value [string map [list {"} {""}] [get_property $p $ip]]
             puts $fp "$p\t\"$value\""
@@ -137,6 +145,7 @@ proc build {python mode} {
     report_compile_order -constraints -used_in implementation -file $reports/constraint-order.rpt
     launch_runs synth_1 -jobs 1
     check_run synth_1 synth_design
+    report_compile_order -sources -used_in implementation -file $reports/implementation-inputs.rpt
     report_ip_status -license_status -file $reports/ip-product-licenses.rpt
     launch_runs impl_1 -to_step route_design -jobs 1
     check_run impl_1 route_design

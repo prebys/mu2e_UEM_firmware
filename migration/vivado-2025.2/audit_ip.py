@@ -79,7 +79,10 @@ def compare_core(out, name, source, mode, required, errors):
     entry = {"file": str(path.relative_to(out)), "sha256": sha,
              "from": ref, "to": props["IPDEF"], "locked": props["IS_LOCKED"]}
     if name == JESD and mode == "retained":
-        dcp = path.with_suffix(".dcp")
+        dcp = Path(props["RETAINED_DCP"]).resolve()
+        if not dcp.is_relative_to(out) or dcp.name != name + ".dcp":
+            raise ValueError(f"unexpected DCP attached to retained XCI: {dcp}")
+        entry["retained_dcp"] = str(dcp.relative_to(out))
         entry["retained_dcp_sha256"] = hashlib.sha256(dcp.read_bytes()).hexdigest()
         if (path.read_bytes() != (originals / path.name).read_bytes() or ref != props["IPDEF"]
                 or entry["retained_dcp_sha256"] != PHY_DCP):

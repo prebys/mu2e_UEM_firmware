@@ -64,6 +64,16 @@ class CandidateTests(unittest.TestCase):
         dcps = list(out.rglob("*.dcp"))
         self.assertEqual([p.stem for p in dcps], [build.JESD])
         self.assertEqual(build.digest(dcps[0]), audit_ip.PHY_DCP)
+        xci = dcps[0].with_suffix(".xci")
+        ref, _, _ = audit_ip.legacy(xci)
+        evidence = out / f"reports/{build.JESD}.tsv"
+        evidence.write_text(f"IP_FILE\t{xci}\nIPDEF\t{ref}\nIS_LOCKED\t1\nRETAINED_DCP\t{dcps[0]}\n")
+        errors = []
+        audit_ip.compare_core(out, build.JESD, "jesd204_adc", "retained", [], errors)
+        self.assertEqual(errors, [])
+        dcps[0].write_bytes(b"wrong checkpoint")
+        audit_ip.compare_core(out, build.JESD, "jesd204_adc", "retained", [], errors)
+        self.assertIn("DCP changed", errors[0])
 
     def test_upgrade_audit(self):
         # Synthetic modern XCI/object pairs exercise the checker, never vendor evidence.
@@ -95,11 +105,15 @@ class CandidateTests(unittest.TestCase):
         p.write_text(json.dumps(d))
         live = self.out / "reports/gig_ethernet_pcs_pma_0.tsv"
         live.write_text(live.read_text().replace("CONFIG.RxGmiiClkSrc\tTXOUTCLK", "CONFIG.RxGmiiClkSrc\tRXOUTCLK"))
+        fifo = self.out / "reports/peakhigh_fifo.tsv"
+        fifo.write_text(fifo.read_text().replace("CONFIG.synchronization_stages\t2",
+                                                 "CONFIG.synchronization_stages\t3"))
         base = self.out / "reports/original/microblaze_mcs_0.xci"
         (self.out / "src/ip/microblaze_mcs_0" / base.name).write_bytes(base.read_bytes())
         with self.assertRaises(ValueError) as failure:
             audit_ip.audit(self.out, "native")
-        for fragment in ("C_LANES", "port rxp_in", "RxGmiiClkSrc", "still points at the original XCI"):
+        for fragment in ("C_LANES", "port rxp_in", "RxGmiiClkSrc", "synchronization_stages",
+                         "still points at the original XCI"):
             self.assertIn(fragment, str(failure.exception))
 
 
