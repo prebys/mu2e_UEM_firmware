@@ -18,6 +18,36 @@ AMD removed 7-series support from JESD204 PHY v4.1. A second, explicitly mixed b
 python3 migration/vivado-2025.2/build.py --retain-jesd /tmp/uem-retained-jesd-2025.2
 ```
 
+On ExtMon, 2025.2 synthesis of the unmodified RTL stopped at
+`peakfinding.vhd:437` because the unused `count` signal has range 0 to 0 and
+decrements below zero. To reproduce the build that passed synthesis, use:
+
+```sh
+python3 migration/vivado-2025.2/build.py --retain-jesd --omit-unused-counters /tmp/uem-retained-readout-2025.2
+```
+
+The optional patch removes unused counter declarations and assignments in the
+staged copies of `peakfinding` and `peakdata_stream`. The launcher verifies the
+frozen inputs first, records the patch digest in `build-input.txt` and writes
+the effective input digests to the output's `inputs.tsv`. Both frozen
+full-payload readout scoreboards pass with this patch.
+
+The ExtMon implementation uses two additional migration options:
+
+```sh
+python3 migration/vivado-2025.2/build.py --retain-jesd --omit-unused-counters \
+    --retarget-pcs-clock --trim-unused-amc-tx /tmp/uem-extmon-2025.2
+```
+
+`--retarget-pcs-clock` corrects four pin references in the staged timing XDC.
+The 17.0 PCS/PMA moved the MMCM under `txoutclk_wiz_i/inst`. The 8 ns output
+still feeds the same user clock. The two asynchronous clock relationships
+match the 2016.2 constraints. `--trim-unused-amc-tx` restores 2016.2's
+post-opt removal of the eight undriven differential TX outputs on AMC lanes
+4 through 7. The hook requires a single permanently disabled OBUFT per port,
+with its data input tied low and its tristate input tied high. It aborts on
+any other connectivity. Both options leave the original board HDL intact.
+
 The retained core has Git tree `397bef7d5389aefbbeaadca0658daf00e1f2c82e`. Its out-of-context DCP identifies Vivado 2016.2 build 1577090, the UEM part and top `jesd204_phy_1`. Its SHA-256 is `55feccba3f565d912c8daf51c7ff36f6a09425a689cda522e7268cda18b1b186`. The launcher inventories each retained file. Acceptance of that DCP in 2025.2 remains a vendor build question.
 
 ## Build inputs and effective settings

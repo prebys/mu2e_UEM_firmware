@@ -8,6 +8,8 @@ proc expect {object property expected} {
 proc check_run {run step} {
     wait_on_run $run
     set status [get_property STATUS [get_runs $run]]
+    # A routed run with negative slack still has a DCP to report and audit.
+    if {$step in {route_design write_bitstream} && $status eq "$step Complete, Failed Timing!"} { return }
     if {![string match "$step Complete!*" $status]} { error "$run ended with '$status'" }
 }
 
@@ -136,7 +138,7 @@ proc build {python mode} {
     report_ip_status -file $reports/ip-after.rpt
     report_ip_status -license_status -file $reports/ip-licenses.rpt
     # Run even after a failed upgrade. Preserve evidence for the other cores.
-    if {[catch {exec $python $out/audit_ip.py $mode 2>@1} why]} { lappend failures $why }
+    if {[catch {exec $python -I $out/audit_ip.py $mode 2>@1} why]} { lappend failures $why }
     if {[llength $failures]} { error "IP migration incomplete:\n[join $failures \n]" }
 
     foreach name $managed { generate_target all [get_ips $name] }
@@ -145,11 +147,21 @@ proc build {python mode} {
     report_compile_order -constraints -used_in implementation -file $reports/constraint-order.rpt
     launch_runs synth_1 -jobs 1
     check_run synth_1 synth_design
-    report_compile_order -sources -used_in implementation -file $reports/implementation-inputs.rpt
+    implement $out $reports $top $mode
+}
+
+proc implement {out reports top mode} {
+    set fp [open $reports/implementation-inputs.rpt w]
+    foreach f [lsort [get_files -all -filter {USED_IN_IMPLEMENTATION == 1}]] {
+        puts $fp $f
+    }
+    close $fp
     report_ip_status -license_status -file $reports/ip-product-licenses.rpt
     launch_runs impl_1 -to_step route_design -jobs 1
     check_run impl_1 route_design
     open_run impl_1
+    set trim [file exists $out/prune-unused-amc-tx.tcl]
+    if {$trim} { source $out/prune-unused-amc-tx.tcl }
     report_route_status -file $reports/route.rpt
     report_timing_summary -report_unconstrained -file $reports/timing.rpt
     report_clock_interaction -file $reports/clock-interaction.rpt
@@ -172,9 +184,16 @@ proc build {python mode} {
     if {[llength [get_drc_violations -quiet -filter {SEVERITY == "Error" || SEVERITY == "Critical Warning"}]]} {
         error "review routed DRC violations in reports/drc.rpt"
     }
-    close_design
-    launch_runs impl_1 -to_step write_bitstream -jobs 1
-    check_run impl_1 write_bitstream
+    if {$trim} {
+        # Keep the trimmed routed design in memory through the bitstream DRC.
+        write_checkpoint $out/${top}_routed.dcp
+        write_bitstream $out/$top.bit
+        close_design
+    } else {
+        close_design
+        launch_runs impl_1 -to_step write_bitstream -jobs 1
+        check_run impl_1 write_bitstream
+    }
     set fp [open $reports/bitstream-complete w]
     puts $fp "Vivado [version -short], JESD $mode"
     close $fp

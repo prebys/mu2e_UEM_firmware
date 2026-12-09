@@ -98,6 +98,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("output", type=Path, help="new build directory")
     ap.add_argument("--prepare-only", action="store_true", help="stage and hash the build inputs")
+    ap.add_argument("--omit-unused-counters", action="store_true",
+                    help="remove two unused readout counters from the staged VHDL")
+    ap.add_argument("--retarget-pcs-clock", action="store_true",
+                    help="retarget the four legacy PCS clock groups to the v17.0 MMCM")
+    ap.add_argument("--trim-unused-amc-tx", action="store_true",
+                    help="trim verified always-disabled AMC TX outputs on the routed design")
     ap.add_argument("--retain-jesd", action="store_true",
                     help="explicitly use UEM's baseline JESD v3.1 products for this build")
     args = ap.parse_args()
@@ -105,6 +111,31 @@ def main():
     if any((p / ".git").exists() for p in (out, *out.parents)):
         ap.error("choose a new output directory outside any checkout")
     prepare(out, args.retain_jesd)
+    if args.trim_unused_amc_tx:
+        hook = out / "prune-unused-amc-tx.tcl"
+        shutil.copyfile(HERE / hook.name, hook)
+        with (out / "build-input.txt").open("a") as receipt:
+            print(f"post-route disabled TX trimming script {digest(hook)}", file=receipt)
+    if args.omit_unused_counters:
+        patch = out / "reports/unused-readout-counters.patch"
+        shutil.copyfile(HERE / patch.name, patch)
+        subprocess.run(["git", "apply", str(patch)], cwd=out, check=True)
+        with (out / "build-input.txt").open("a") as receipt:
+            print(f"staged readout patch {digest(patch)}", file=receipt)
+    if args.retarget_pcs_clock:
+        xdc = out / "src/constraints/imports/timing_fmc228_pcie.xdc"
+        old = b"pcs_pma/U0/core_clocking_i/mmcm_adv_inst/CLKOUT0"
+        new = b"pcs_pma/U0/core_clocking_i/txoutclk_wiz_i/inst/mmcm_adv_inst/CLKOUT0"
+        data = xdc.read_bytes()
+        if data.count(old) != 4:
+            raise ValueError("expected the four original PCS clock-group pin selections")
+        xdc.write_bytes(data.replace(old, new))
+        with (out / "build-input.txt").open("a") as receipt:
+            print(f"staged PCS v17 clock-group XDC {digest(xdc)}", file=receipt)
+    if args.omit_unused_counters or args.retarget_pcs_clock:
+        with (out / "inputs.tsv").open("w") as manifest:
+            for role, library, rel, _ in rows():
+                print(role, library, rel, digest(out / "src" / rel), sep="\t", file=manifest)
     if args.prepare_only:
         return 0
 
@@ -115,19 +146,26 @@ def main():
     exe = str(Path(exe).absolute())
     info = subprocess.check_output([exe, "-version"], cwd=out, text=True)
     (out / "reports/vivado-version.txt").write_text(info)
-    if not re.search(r"\bVivado v2025\.2(?=\s|$)", info):
+    if not re.search(r"\bVivado v2025\.2(?=\s|$)", info, re.IGNORECASE):
         print("GAP: expected Vivado 2025.2, found", info.splitlines()[0])
         return 77
     subprocess.run([exe, "-mode", "batch", "-source", "build.tcl", "-tclargs", sys.executable,
                     "retained" if args.retain_jesd else "native"], cwd=out, check=True)
+    return verify_products(out)
+
+
+def verify_products(out):
     reports = out / "reports"
     result = out / "project/uem.runs/impl_1" / f"{TOP}.bit"
+    if (out / "prune-unused-amc-tx.tcl").is_file():
+        result = out / f"{TOP}.bit"
     if not (reports / "bitstream-complete").is_file() or not result.is_file() or not result.stat().st_size:
         raise ValueError("no fresh bitstream completion receipt")
     products = sorted(p for p in out.rglob("*") if p.suffix.lower() in (".xci", ".dcp", ".bit", ".mmi")
                       and not p.is_relative_to(reports / "original") and p.is_file())
     (reports / "products.sha256").write_text("".join(f"{digest(p)}  {p.relative_to(out)}\n" for p in products))
     check_mmi(reports / "monitor.mmi")
+    os.environ.setdefault("UEM_ROOT", str(ROOT))
     timing_metrics = runpy.run_path(str(ROOT / "tests/baseline/archive.py"))["timing_metrics"]
     metrics = timing_metrics((reports / "timing.rpt").read_text())
     summary = f"{digest(result)}  {result.relative_to(out)}\n{metrics}\n"
