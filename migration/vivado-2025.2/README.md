@@ -46,7 +46,9 @@ match the 2016.2 constraints. `--trim-unused-amc-tx` restores 2016.2's
 post-opt removal of the eight undriven differential TX outputs on AMC lanes
 4 through 7. The hook requires a single permanently disabled OBUFT per port,
 with its data input tied low and its tristate input tied high. It aborts on
-any other connectivity. Both options leave the original board HDL intact.
+any other connectivity. The launcher trims these outputs on the routed design
+and runs one post-route physical optimization pass if setup slack is negative.
+The pass changes placement or routing with the same timing constraints.
 
 The retained core has Git tree `397bef7d5389aefbbeaadca0658daf00e1f2c82e`. Its out-of-context DCP identifies Vivado 2016.2 build 1577090, the UEM part and top `jesd204_phy_1`. Its SHA-256 is `55feccba3f565d912c8daf51c7ff36f6a09425a689cda522e7268cda18b1b186`. The launcher inventories each retained file. Acceptance of that DCP in 2025.2 remains a vendor build question.
 

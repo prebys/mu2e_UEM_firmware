@@ -162,6 +162,10 @@ proc implement {out reports top mode} {
     open_run impl_1
     set trim [file exists $out/prune-unused-amc-tx.tcl]
     if {$trim} { source $out/prune-unused-amc-tx.tcl }
+    if {$trim && [llength [get_timing_paths -quiet -delay_type max -max_paths 1 -slack_lesser_than 0]]} {
+        report_timing_summary -file $reports/before-post-route-opt.rpt
+        phys_opt_design -directive Explore
+    }
     report_route_status -file $reports/route.rpt
     report_timing_summary -report_unconstrained -file $reports/timing.rpt
     report_clock_interaction -file $reports/clock-interaction.rpt
