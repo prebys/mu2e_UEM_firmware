@@ -15,6 +15,14 @@ The 2016.2 reference skipped the missing historical hook and closed timing at +0
 
 The ExtMon build root is `/home/mu2eextmon/rhensley/UEM_firmware/builds/2025.2/d2eb192e-01`. The WSL evidence mirror is `/home/rhensley/.local/share/uem-builds/extmon/2025.2/d2eb192e-01`. Both contain `BUILD.md` and `final-artifacts.sha256`. The measured builds used separate logged stages. Local recipe commit `5b4de9c` incorporates the measured post-route optimization in the launcher.
 
+## Simulation on the built candidate
+
+The staged HDL matched the passing build's 66-input manifest. GHDL 5.0.1, NVC 1.23.1 and XSim 2025.2 reproduced the saved trigger observations for the 2016 inputs, including 8,192 recognition cases and all ten phase-sensitive handoff scenarios. Of 16 source completions, four fixed phases delivered all 16 events, four delivered none, and both drifting phases delivered eight. XSim needs finer than its default 1 ps resolution to represent the 4.0025 ns half-period of the last scenario. The comparison used 1 fs. All three simulators produced byte-identical peak and area traces over 256 clocks and the same 2,004 checked event words for two separate acquisitions.
+
+The subevent-limit register at FMC offset `0x004C` feeds a VHDL constant in `event_module`. When the testbench changed the input from zero to one during reset, the RTL in NVC and XSim closed the event after its first subevent. In XSim the same change on a functional netlist of the **routed retained-07 event module** produced both subevents and matched all 2,002 expected words, SHA-256 `f2d2af88cf91ccb3640b4f77de33aef7b6a4434a5030acd5f9c37501ad9e8f36`. The routed test checked the emitted stream, busy, strobe and watchdog. Its two disconnected outputs, `oack` and `outreq1`, could only be checked at RTL. A separate out-of-context synthesized event netlist also passed single, multi and register-change cases. These are functional netlist results. The in-crate register-to-readout path remains a hardware qualification item.
+
+For the three regenerated FIFOs, XSim ran the same scoreboard on the behavioral wrappers and synthesized primitive netlists. Each set returned 100,992 checked 32-bit words. All three cores took 20 write clocks to release full after cold and occupied resets. Cross-release measurements of those latencies require corresponding vendor FIFO runs by the 2016 owner. The reusable [benches and comparison instructions](../../tests/sim_compare/README.md) are in this migration checkout. Local evidence is under `~/.local/share/uem-builds/sim-compare/`.
+
 ## Original offline investigation
 
 **Offline parity observed. Vendor build and bench qualification open.** Both 2025.2 build modes prepared their inputs and returned 77 because this WSL2 host has no configured Vivado executable. There is no UEM 2025.2 generated project, upgraded XCI, vendor simulation, routed design or bitstream from this run. The staged six original XCIs identify 2016.2.
