@@ -1,0 +1,109 @@
+{
+  "releases": {
+    "v01": {
+      "archive": {
+        "commit": "20da21edbf0410216ee75196e305c176f35b3044",
+        "path": "bitfiles/top_fmc228_pcie_v01.bit",
+        "file_sha256": "cc8a2b4b8640e2583fd1c7a79e02559d8316bd39eb108bd09fd45f9713505c36",
+        "payload_sha256": "676b6fa60aec60b586040c91a28080ee6801617206290442d559c85dd9d4737c",
+        "payload_bytes": 6793248
+      },
+      "builds": [
+        {
+          "os": "Linux",
+          "machine": "linux-station",
+          "source_commit": "e81006871eeadc1223772bdfb964dc9723169412",
+          "vivado_version": "2016.2",
+          "vivado_build": 1577090,
+          "configuration": "Synthesis pre-hook sets general.maxThreads to 2",
+          "file_sha256": "b571c06c649221cc3bf62629ff17f61facd4a520b3bb16b34a487552b00c2377",
+          "payload_sha256": "676b6fa60aec60b586040c91a28080ee6801617206290442d559c85dd9d4737c",
+          "payload_bytes": 6793248,
+          "matches_archive_payload": true
+        }
+      ]
+    },
+    "v27.2": {
+      "archive": {
+        "commit": "1fed7f26867d7bea3bba6c913c5fd824bf8f4f0a",
+        "path": "vivado_project/project_dir/mu2e_UEM_firmware.runs/impl_1/top_fmc228_pcie.bit",
+        "file_sha256": "d4a500b9c8f6d908565d25822dd096fe118cf2e2e511ea849bec2c7da7c970f2",
+        "payload_sha256": "cfdb4d88c720124825a2ed06594697f482f9c190f90fe80ccfff177a329c228c",
+        "payload_bytes": 8255608
+      },
+      "builds": [
+        {
+          "os": "Windows",
+          "machine": "windows-workstation",
+          "source_commit": "1fed7f26867d7bea3bba6c913c5fd824bf8f4f0a",
+          "vivado_version": "2016.2",
+          "vivado_build": 1577090,
+          "configuration": "Committed project with default threading",
+          "file_sha256": "e2e24eae83ac16cb8ca0b812cf9c06a41a5103b9fae6b26d4b62c3cf92f2fe42",
+          "payload_sha256": "cfdb4d88c720124825a2ed06594697f482f9c190f90fe80ccfff177a329c228c",
+          "payload_bytes": 8255608,
+          "matches_archive_payload": true
+        },
+        {
+          "os": "Linux",
+          "machine": "linux-station",
+          "source_commit": "1fed7f26867d7bea3bba6c913c5fd824bf8f4f0a",
+          "vivado_version": "2016.2",
+          "vivado_build": 1577090,
+          "configuration": "Committed project with default threading",
+          "file_sha256": "893ba66788469af581afdd3f8ad8028d11bd56ee43ed1f44fad2a7f98b0417ab",
+          "payload_sha256": "42b29b01d5a5de1bbbabe038d92a683a3b56bcb6df9bc6d59b8b013c9076aab4",
+          "payload_bytes": 8313620,
+          "matches_archive_payload": false
+        }
+      ]
+    },
+    "v28.4": {
+      "archive": {
+        "commit": "0fe02fdc758ec66b00b3a6155c1e992ea5357748",
+        "path": "vivado_project/project_dir/mu2e_UEM_firmware.runs/impl_1/top_fmc228_pcie.bit",
+        "file_sha256": "29bba9d9f68d04996d6f99e5e1507075d7c67434c9a6517ca149e89ad60cacc7",
+        "payload_sha256": "69269232225d35e5dad00bc024ab086d9eb30c1e1c5c559a89330e0e224ee482",
+        "payload_bytes": 8039596
+      },
+      "builds": [
+        {
+          "os": "Windows",
+          "machine": "windows-workstation",
+          "source_commit": "0fe02fdc758ec66b00b3a6155c1e992ea5357748",
+          "vivado_version": "2016.2",
+          "vivado_build": 1577090,
+          "configuration": "Pre-hook removed. Synthesis continued with one worker after a helper stalled",
+          "file_sha256": "c4f0d144444bc60199a3ffa3986e2f098446be1361b117576601df091253f87e",
+          "payload_sha256": "69269232225d35e5dad00bc024ab086d9eb30c1e1c5c559a89330e0e224ee482",
+          "payload_bytes": 8039596,
+          "matches_archive_payload": true
+        },
+        {
+          "os": "Linux",
+          "machine": "linux-station",
+          "source_commit": "0fe02fdc758ec66b00b3a6155c1e992ea5357748",
+          "vivado_version": "2016.2",
+          "vivado_build": 1577090,
+          "configuration": "Recreated pre-hook sets general.maxThreads to 1",
+          "file_sha256": "399b8d73723be121adba902a788f7f9ae0f5220328f1f1de19aa66b1151f9b91",
+          "payload_sha256": "4b13490130f720afb7f35d95d8c16bd6812bdeb37c620ffd7f3ad288c10b1192",
+          "payload_bytes": 7698352,
+          "matches_archive_payload": false
+        },
+        {
+          "os": "Linux",
+          "machine": "linux-station",
+          "source_commit": "9daea7137366003c9f9bd4136867401667621ca6",
+          "vivado_version": "2016.2",
+          "vivado_build": 1577090,
+          "configuration": "Pre-hook disabled and IP outputs regenerated from their configurations",
+          "file_sha256": "9d8eaf6dff27bcddeb318bc76809c0e277f400f2b430db496fb7965ac64b8d26",
+          "payload_sha256": "0fee33402cc1a1ad7069f6803aebea14e96b8c82e61868aa881a276742e576ec",
+          "payload_bytes": 7853800,
+          "matches_archive_payload": false
+        }
+      ]
+    }
+  }
+}

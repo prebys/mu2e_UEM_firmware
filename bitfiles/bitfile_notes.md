@@ -1,3 +1,5 @@
+See [verified bitfile checksums](checksums.json) for the archived images and observed rebuilds. `file_sha256` hashes the whole .bit file, including its header. `payload_sha256` hashes the configuration bytes carried by the .bit file. The rebuild records give the source commit, machine, operating system, Vivado version, and build configuration.
+
 top_fmc228_pcie_newAlgPeak_v7.bit:
 	Renamed from "top_fmc228_pcie_newAlgPeak_v7.bit"
 	Minh's original bitfile.
