@@ -1,5 +1,22 @@
 # UEM migration findings, 9 December 2026
 
+## ExtMon vendor results
+
+Two independent synthesis and implementation attempts from candidate `d2eb192e` produced fresh timing-clean UEM images on `mu2e-extmon-fw-01.fnal.gov` using Vivado 2025.2 build 6299465. Both used the frozen monitor ELF, the original UEM JESD v3.1 checkpoint in both receivers, and five regenerated IPs. The 2025.2 catalog cannot upgrade the JESD PHY for the UEM part. The migration's staged readout-counter removal passed the frozen full-payload scoreboards. The four PCS clock references and eight permanently disabled AMC TX outputs required the compatibility steps in [the build instructions](README.md).
+
+| Final image | SHA-256 | Setup / hold / pulse-width slack (ns) |
+| --- | --- | --- |
+| retained-05 | `1bc726b200697bc4a3b50e471bb614a39110ac130a07ea34e56b5ad10f188a60` | +0.038 / +0.042 / +0.125 |
+| retained-07 | `97ce46d6d92db6a36796db20619489010a0a3a40db9221b1bd9ce3ab767a2e64` | +0.008 / +0.042 / +0.125 |
+
+The second route missed setup on one LED output by 0.037 ns before post-route physical optimization. It passed after `phys_opt_design -directive Explore` under the same constraints. Both finished designs had all 35,648 routable nets routed, nine GTX channels, 19,640 slice LUTs, 18,273 registers, 453 block RAM tiles and 31 DSPs. Routed DRC had 72 warnings/advisories, zero errors and zero critical warnings. Reapplying the scoped ELF with updatemem reproduced each configuration payload byte for byte.
+
+The 2016.2 reference skipped the missing historical hook and closed timing at +0.057 / +0.043 / +0.125 ns. Its 12,955 routed DRC findings and the 2025.2 total use different rule sets. Critical CDC paths total 4,408 in 2016.2 and 4,380 in 2025.2. The newer reports identify 12 reset-fanout paths into the regenerated FIFOs, which now enable their reset safety circuit by default. Both releases report incomplete endpoint and I/O delay coverage. Monitor boot, link training and acquisition still require bench evidence.
+
+The ExtMon build root is `/home/mu2eextmon/rhensley/UEM_firmware/builds/2025.2/d2eb192e-01`. The WSL evidence mirror is `/home/rhensley/.local/share/uem-builds/extmon/2025.2/d2eb192e-01`. Both contain `BUILD.md` and `final-artifacts.sha256`. The measured builds used separate logged stages. Local recipe commit `5b4de9c` incorporates the measured post-route optimization in the launcher.
+
+## Original offline investigation
+
 **Offline parity observed. Vendor build and bench qualification open.** Both 2025.2 build modes prepared their inputs and returned 77 because this WSL2 host has no configured Vivado executable. There is no UEM 2025.2 generated project, upgraded XCI, vendor simulation, routed design or bitstream from this run. The staged six original XCIs identify 2016.2.
 
 Implementation under test was clean commit `754df1e9900294e9ac2ecdd034b6d466c63ffbbd` on `t3/vivado-2025-2-migration`. The starting commit was `9daea7137366003c9f9bd4136867401667621ca6`, also the tip of `tests/uem-regression` at the time of verification. The frozen suite tree (`1c7fbb2b1ba32c92dfc5321233b9b996b6c9975b`), UEM source tree (`017cd5b379dd18cfe548d3e00c0fc1d6dcec3ea0`) and original XPR blob (`16a280cde0a2ad02ae170abcdec6290d94312c71`) match the starting commit. Changes to build inputs live under the separate migration directory.
