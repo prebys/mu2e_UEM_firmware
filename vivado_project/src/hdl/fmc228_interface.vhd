@@ -35,6 +35,7 @@ entity fmc228_interface is
     u : out std_logic_vector(2 downto 0);
     trig_in : in std_logic;
     trig_out : out std_logic;
+    ext_trigger_select : out std_logic;
 
     clk20mhz : in std_logic;
     bco : in std_logic_vector(47 downto 0);
@@ -404,6 +405,7 @@ end component;
 
   constant address_trigger_counter : std_logic_vector(15 downto 0) := x"0070";
   constant address_trigger_counter2 : std_logic_vector(15 downto 0) := x"0074";
+  constant address_ext_trigger_select : std_logic_vector(15 downto 0) := x"0078";
 
   signal adc_buffer_csr : std_logic_vector(31 downto 0) := x"00000001";
   type adc_buffer_status_t is array(3 downto 0) of std_logic_vector(31 downto 0);
@@ -494,6 +496,7 @@ end component;
   signal adc_fd_r : std_logic_vector(3 downto 0);
   signal trigger_output : std_logic;
   signal trigger_mask : std_logic_vector(7 downto 0);
+  signal ext_trigger_select_reg : std_logic := '0';
   signal trigger_delay : std_logic_vector(31 downto 0);
   signal trigger_algorithm : std_logic_vector(7 downto 0);
   signal trigger_inhibit : std_logic;
@@ -696,6 +699,7 @@ begin
   );
   
   oself_trig <= trigger_output;
+  ext_trigger_select <= ext_trigger_select_reg;
   --g_bp : for i in 0 to 3 generate
   --  bp_imp : adc_buffer_pool
   --  generic map (
@@ -1115,6 +1119,8 @@ begin
               adc_buffer_csr <= iobus.io_write_data;
             when address_fmc228_trigger_mask =>
               trigger_mask <= iobus.io_write_data(7 downto 0);
+            when address_ext_trigger_select =>
+              ext_trigger_select_reg <= iobus.io_write_data(0);
             when address_fmc228_trigger_pres =>
               trigger_prescale <= iobus.io_write_data(15 downto 0);
             when address_fmc228_trigger_delay =>
@@ -1169,6 +1175,8 @@ begin
               latched_data <= adc_buffer_csr;
             when address_fmc228_trigger_mask =>
               latched_data <= x"000000" & trigger_mask;
+            when address_ext_trigger_select =>
+              latched_data <= (0 => ext_trigger_select_reg, others => '0');
             when address_fmc228_trigger_pres =>
               latched_data <= x"0000" & trigger_prescale;
             when address_fmc228_trigger_delay =>

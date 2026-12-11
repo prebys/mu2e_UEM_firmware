@@ -397,6 +397,11 @@ architecture behavioral of top_fmc228_pcie is
   
   signal adc_trig : std_logic;
   signal self_trig_card0 : std_logic;
+  signal ext_trigger_select : std_logic;
+  signal ext_trigger_select_sync : std_logic_vector(1 downto 0) := "00";
+  signal selected_ext_trigger : std_logic;
+  attribute ASYNC_REG : string;
+  attribute ASYNC_REG of ext_trigger_select_sync : signal is "TRUE";
 
   signal fmc_card0_ack : std_logic;
 
@@ -449,6 +454,7 @@ end component;
     u : out std_logic_vector(2 downto 0);
     trig_in : in std_logic;
     trig_out : out std_logic;
+    ext_trigger_select : out std_logic;
 
     clk20mhz : in std_logic;
     bco : in std_logic_vector(47 downto 0);
@@ -873,6 +879,7 @@ begin
     u => fmc_led,
     trig_in => adc_trig, --fmc_trig_in, --amc_req1, --
     trig_out => open,
+    ext_trigger_select => ext_trigger_select,
 
     clk20mhz => clk20mhz,
     bco => bco_counter,
@@ -1268,9 +1275,12 @@ event_amc_imp : event_amc
 
     test_led <= not fmc_trig_in;     
 
+  selected_ext_trigger <= fmc_trig_in_card1 when ext_trigger_select_sync(1) = '1' else fmc_trig_in;
+
   process ( gbe_stream_clka ) begin
      if ( gbe_stream_clka'event and gbe_stream_clka = '1' ) then
-        if ( fmc_trig_in = '1'  or self_trig_card0 = '1') then
+        ext_trigger_select_sync <= ext_trigger_select_sync(0) & ext_trigger_select;
+        if ( selected_ext_trigger = '1' or self_trig_card0 = '1' ) then
              adc_trig <= '1';
         else
              adc_trig <= '0';
