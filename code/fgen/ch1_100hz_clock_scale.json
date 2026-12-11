@@ -1,0 +1,15 @@
+{
+  "CH1": {
+    "OUTP": "OFF",
+    "OUTP:LOAD": 50,
+    "OUTP:POL": "INV",
+    "FUNC": "PULS",
+    "FREQ": 100,
+    "VOLT:UNIT": "VPP",
+    "VOLT:LOW": 0.0005,
+    "VOLT:HIGH": 0.5,
+    "PULSE:WIDT": 0.000001,
+    "PULSE:TRAN:LEAD": 1e-8,
+    "PULSE:TRAN:TRA": 1e-8
+  }
+}
