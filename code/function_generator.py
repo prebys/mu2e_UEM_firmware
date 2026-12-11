@@ -1,21 +1,11 @@
 #!/usr/bin/env python3
-"""
-Rigol DG832 helper:
+"""Read or apply a Rigol DG832 JSON preset over USBTMC."""
 
-- Without args:
-    python3 function_generator.py
-  -> queries CH1 & CH2, prints JSON, saves to dg832_config_<timestamp>.json
-
-- With a JSON config file:
-    python3 function_generator.py path/to/config.json
-  -> loads CH1/CH2 settings from file, applies them to the DG832,
-     then re-queries and saves a new snapshot.
-"""
-
+import argparse
 import sys
 import json
 import datetime
-import usbtmc
+import math
 
 VID = 0x1ab1
 PID = 0x0643
@@ -26,9 +16,21 @@ save_new_snapshot = False
 # ---------------- basic USBTMC helpers ----------------
 
 def connect():
+    import usbtmc
+
     inst = usbtmc.Instrument(VID, PID)
     inst.timeout = 2.0   # seconds
     return inst
+
+def return_to_local_and_close(inst):
+    try:
+        if getattr(inst, "iface", None) is not None:
+            # python-usbtmc's local() is unimplemented.
+            reply = list(inst.device.ctrl_transfer(0xA1, 161, 0, inst.iface.bInterfaceNumber, 1))
+            if reply != [0x01]:
+                raise RuntimeError(f"USB488 GO_TO_LOCAL returned {reply}")
+    finally:
+        inst.close()
 
 def ask(inst, cmd, strip=True):
     try:
@@ -40,10 +42,13 @@ def ask(inst, cmd, strip=True):
 def write(inst, cmd):
     try:
         inst.write(cmd)
-        # print(f"> {cmd}")   # uncomment for verbose logging
-        return True
-    except Exception:
-        return False
+    except Exception as exc:
+        raise RuntimeError(f"{cmd}: {exc}") from exc
+
+def check_scpi_error(inst):
+    reply = inst.ask("SYST:ERR?").strip()
+    if reply.split(",", 1)[0].strip() not in ("0", "+0"):
+        raise RuntimeError(f"DG832 error queue: {reply}")
 
 # ---------------- helpers for applying settings ----------------
 
@@ -51,15 +56,13 @@ def _float_or_none(value):
     """Convert string like '1.000000E+03' to float, but keep N/A etc. as None."""
     if value is None:
         return None
-    if isinstance(value, (int, float)):
-        return float(value)
     s = str(value).strip()
     if s == "" or s.startswith("N/A"):
         return None
-    try:
-        return float(s)
-    except Exception:
-        return None
+    number = float(s)
+    if not math.isfinite(number):
+        raise ValueError(f"Expected a finite number, got {s!r}")
+    return number
 
 def _scpi_bool(v):
     if isinstance(v, bool):
@@ -67,7 +70,9 @@ def _scpi_bool(v):
     s = str(v).strip().upper()
     if s in ('ON', '1', 'TRUE'):
         return 'ON'
-    return 'OFF'
+    if s in ('OFF', '0', 'FALSE'):
+        return 'OFF'
+    raise ValueError(f"Expected ON or OFF, got {v!r}")
 
 def _norm_func(name):
     if not name:
@@ -89,7 +94,7 @@ def apply_channel_settings(inst, ch: int, settings: dict):
 
     Expected keys (all optional):
       func, freq, volt, unit, offset, phase, high, low,
-      output, load, duty, pulse_width, rise, fall
+      output, load, square_duty, pulse_duty, pulse_width, rise, fall
     """
     if not settings:
         return
@@ -98,12 +103,18 @@ def apply_channel_settings(inst, ch: int, settings: dict):
     O = lambda suffix="": f"OUTP{ch}{suffix}"
 
     s = {k.lower(): v for k, v in settings.items() if v is not None}
+    output = s.get('output')
+    if output == 'OFF':
+        write(inst, O(" OFF"))
+        if _scpi_bool(inst.ask(O("?"))) != "OFF":
+            raise RuntimeError(f"CH{ch} output did not turn off")
 
-    # Function first
+    # The load setting affects how the generator interprets voltage levels.
+    if 'load' in s:
+        write(inst, O(f":LOAD {s['load']}"))
+
     if 'func' in s:
-        fn = _norm_func(s['func'])
-        if fn:
-            write(inst, P(f"FUNC {fn}"))
+        write(inst, P(f"FUNC {s['func']}"))
 
     # Units (VPP/VRMS) before amplitude
     if 'unit' in s:
@@ -122,68 +133,56 @@ def apply_channel_settings(inst, ch: int, settings: dict):
         write(inst, P(f"PHAS {s['phase']}"))
 
     # High/Low levels
-    if 'high' in s:
-        write(inst, P(f"VOLT:HIGH {s['high']}"))
     if 'low' in s:
         write(inst, P(f"VOLT:LOW {s['low']}"))
-
-    # Load
-    if 'load' in s:
-        val = s['load']
-        if isinstance(val, (int, float)):
-            write(inst, O(f":LOAD {val}"))
-        else:
-            write(inst, O(f":LOAD {str(val).upper()}"))
+    if 'high' in s:
+        write(inst, P(f"VOLT:HIGH {s['high']}"))
 
     # Function-specific
-    if 'duty' in s:
-        write(inst, P(f"SQU:DCYC {s['duty']}"))
-        write(inst, P(f"PULS:DCYC {s['duty']}"))
+    if 'square_duty' in s:
+        write(inst, P(f"FUNC:SQU:DCYC {s['square_duty']}"))
     if 'pulse_width' in s:
         write(inst, P(f"PULS:WIDT {s['pulse_width']}"))
+    elif 'pulse_duty' in s:
+        write(inst, P(f"PULS:DCYC {s['pulse_duty']}"))
     if 'rise' in s:
         write(inst, P(f"PULS:TRAN:LEAD {s['rise']}"))
     if 'fall' in s:
         write(inst, P(f"PULS:TRAN:TRA {s['fall']}"))
 
-    # Output last
-    if 'output' in s:
-        write(inst, f"OUTP{ch} {_scpi_bool(s['output'])}")
+    check_scpi_error(inst)
+    if output == 'ON':
+        write(inst, O(" ON"))
+        check_scpi_error(inst)
 
 # ---------------- mapping from saved JSON -> settings dict ----------------
 
 def settings_from_dump(d: dict) -> dict:
     """Convert a channel dump (CH1/CH2 from JSON file) into a settings dict."""
-    if not d:
-        return {}
+    if not isinstance(d, dict):
+        raise ValueError("Channel settings must be a JSON object")
 
     s = {}
 
     # func
     func = d.get("FUNC")
     if func and not str(func).startswith("N/A"):
+        func = _norm_func(func)
+        if not func or not func.isascii() or not func.isalnum():
+            raise ValueError(f"Invalid waveform {func!r}")
         s['func'] = func
 
-    # core numeric
-    freq = _float_or_none(d.get("FREQ"))
-    volt = _float_or_none(d.get("VOLT"))
-    offs = _float_or_none(d.get("VOLT:OFFS"))
-    phase = _float_or_none(d.get("PHAS"))
-    vhigh = _float_or_none(d.get("VOLT:HIGH"))
-    vlow  = _float_or_none(d.get("VOLT:LOW"))
-
-    if freq is not None:
-        s['freq'] = freq
-    if volt is not None:
-        s['volt'] = volt
-    if offs is not None:
-        s['offset'] = offs
-    if phase is not None:
-        s['phase'] = phase
-    if vhigh is not None:
-        s['high'] = vhigh
-    if vlow is not None:
-        s['low'] = vlow
+    for field, setting in (
+        ("FREQ", "freq"),
+        ("VOLT", "volt"),
+        ("VOLT:OFFS", "offset"),
+        ("PHAS", "phase"),
+        ("VOLT:HIGH", "high"),
+        ("VOLT:LOW", "low"),
+    ):
+        value = _float_or_none(d.get(field))
+        if value is not None:
+            s[setting] = value
 
     # units
     unit = d.get("VOLT:UNIT")
@@ -192,33 +191,40 @@ def settings_from_dump(d: dict) -> dict:
 
     # output ON/OFF
     outp = d.get("OUTP")
-    if outp and not str(outp).startswith("N/A"):
-        s['output'] = (str(outp).strip().upper() in ("ON", "1"))
+    if outp is not None and outp != "UNKNOWN" and not str(outp).startswith("N/A"):
+        s['output'] = _scpi_bool(outp)
 
     # load
     load_raw = d.get("OUTP:LOAD")
-    if load_raw and not str(load_raw).startswith("N/A"):
-        # Try numeric, else leave as symbolic string (e.g., INF)
-        load_val = _float_or_none(load_raw)
-        s['load'] = load_val if load_val is not None else str(load_raw).strip()
+    if load_raw is not None and not str(load_raw).startswith("N/A"):
+        load = str(load_raw).strip().upper()
+        if load in ("INF", "INFINITY", "HIGHZ"):
+            s['load'] = "INF"
+        elif load in ("MIN", "MINIMUM", "MAX", "MAXIMUM"):
+            s['load'] = load
+        else:
+            ohms = _float_or_none(load)
+            if ohms == 9.9e37:  # DG800 readback for HighZ
+                s['load'] = "INF"
+            elif ohms is not None and ohms.is_integer() and 1 <= ohms <= 10000:
+                s['load'] = int(ohms)
+            else:
+                raise ValueError(f"Invalid load {load_raw!r}")
 
-    # duty from pulse or square
-    duty_p = _float_or_none(d.get("PULSE:DCYC"))
-    duty_s = _float_or_none(d.get("SQU:DCYC"))
-    duty = duty_p if duty_p is not None else duty_s
-    if duty is not None:
-        s['duty'] = duty
-
-    # pulse width / edges
-    pw   = _float_or_none(d.get("PULSE:WIDT"))
-    rise = _float_or_none(d.get("PULSE:TRAN:LEAD"))
-    fall = _float_or_none(d.get("PULSE:TRAN:TRA"))
-    if pw is not None:
-        s['pulse_width'] = pw
-    if rise is not None:
-        s['rise'] = rise
-    if fall is not None:
-        s['fall'] = fall
+    if s.get('func') in (None, "SQU"):
+        duty = _float_or_none(d.get("SQU:DCYC"))
+        if duty is not None:
+            s['square_duty'] = duty
+    if s.get('func') in (None, "PULS"):
+        for field, setting in (
+            ("PULSE:WIDT", "pulse_width"),
+            ("PULSE:DCYC", "pulse_duty"),
+            ("PULSE:TRAN:LEAD", "rise"),
+            ("PULSE:TRAN:TRA", "fall"),
+        ):
+            value = _float_or_none(d.get(field))
+            if value is not None:
+                s[setting] = value
 
     return s
 
@@ -241,57 +247,71 @@ def query_channel(inst, ch: int) -> dict:
 
     # Output state – OUTP{ch}? returns ON/OFF on your unit
     raw_outp = ask(inst, f"OUTP{ch}?")
-    if raw_outp.startswith("N/A"):
-        data["OUTP_RAW"] = raw_outp
+    data["OUTP_RAW"] = raw_outp
+    try:
+        data["OUTP"] = _scpi_bool(raw_outp)
+    except ValueError:
         data["OUTP"] = "UNKNOWN"
-    else:
-        s = raw_outp.strip().upper()
-        data["OUTP_RAW"] = raw_outp
-        data["OUTP"] = "ON" if s in ("ON", "1") else "OFF"
 
     data["OUTP:LOAD"]  = ask(inst, O(":LOAD?"))
 
-    data["PULSE:DCYC"]      = ask(inst, P("PULS:DCYC?"))
-    data["PULSE:WIDT"]      = ask(inst, P("PULS:WIDT?"))
-    data["PULSE:TRAN:LEAD"] = ask(inst, P("PULS:TRAN:LEAD?"))
-    data["PULSE:TRAN:TRA"]  = ask(inst, P("PULS:TRAN:TRA?"))
-    data["SQU:DCYC"]        = ask(inst, P("SQU:DCYC?"))
+    func = _norm_func(data["FUNC"])
+    for key, command, waveform in (
+        ("PULSE:DCYC", "PULS:DCYC?", "PULS"),
+        ("PULSE:WIDT", "PULS:WIDT?", "PULS"),
+        ("PULSE:TRAN:LEAD", "PULS:TRAN:LEAD?", "PULS"),
+        ("PULSE:TRAN:TRA", "PULS:TRAN:TRA?", "PULS"),
+        ("SQU:DCYC", "FUNC:SQU:DCYC?", "SQU"),
+    ):
+        data[key] = ask(inst, P(command)) if func == waveform else "N/A (inactive waveform)"
 
     return data
 
 # ---------------- main ----------------
 
-def main():
-    # Optional config file argument
-    config_path = sys.argv[1] if len(sys.argv) > 1 else None
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("preset", nargs="?", help="JSON snapshot or settings file to apply")
+    parser.add_argument("--channel", type=int, choices=(1, 2), help="apply and read only this channel")
+    args = parser.parse_args(argv)
+    channels = (args.channel,) if args.channel else (1, 2)
+
+    settings = {}
+    if args.preset:
+        try:
+            with open(args.preset) as file:
+                preset = json.load(file)
+            if not isinstance(preset, dict):
+                raise ValueError("Preset must be a JSON object")
+            settings = {ch: settings_from_dump(preset.get(f"CH{ch}", {})) for ch in channels}
+            if not any(settings.values()):
+                raise ValueError("Preset has no settings for the selected channel(s)")
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: Could not load {args.preset}: {exc}", file=sys.stderr)
+            return 1
 
     try:
         inst = connect()
     except Exception as e:
         print(f"ERROR: Could not open USBTMC instrument {hex(VID)}:{hex(PID)}: {e}", file=sys.stderr)
-        sys.exit(1)
+        return 1
 
-    info = {}
-    info["*IDN?"] = ask(inst, "*IDN?")
-
-    # If a config file was specified, load it and apply CH1/CH2
-    if config_path:
+    local_restored = True
+    try:
+        info = {"*IDN?": inst.ask("*IDN?").strip()}
+        for ch, channel_settings in settings.items():
+            apply_channel_settings(inst, ch, channel_settings)
+        for ch in channels:
+            info[f"CH{ch}"] = query_channel(inst, ch)
+    except Exception as exc:
+        print(f"ERROR: DG832 operation failed: {exc}", file=sys.stderr)
+        return 1
+    finally:
         try:
-            with open(config_path, "r") as f:
-                cfg = json.load(f)
-            ch1_cfg = cfg.get("CH1", {})
-            ch2_cfg = cfg.get("CH2", {})
-            ch1_settings = settings_from_dump(ch1_cfg)
-            ch2_settings = settings_from_dump(ch2_cfg)
-            print(f"Applying settings from {config_path} ...")
-            apply_channel_settings(inst, 1, ch1_settings)
-            apply_channel_settings(inst, 2, ch2_settings)
-        except Exception as e:
-            print(f"WARNING: Failed to load/apply config from {config_path}: {e}", file=sys.stderr)
-
-    # Always query current state after (maybe) applying settings
-    info["CH1"] = query_channel(inst, 1)
-    info["CH2"] = query_channel(inst, 2)
+            return_to_local_and_close(inst)
+        except Exception as exc:
+            local_restored = False
+            print(f"ERROR: DG832 USB cleanup failed: {exc}", file=sys.stderr)
 
     # Print and save
     json_text = json.dumps(info, indent=2, sort_keys=False)
@@ -308,6 +328,8 @@ def main():
         except OSError as e:
             print(f"\nWARNING: Could not save JSON to file {filename}: {e}", file=sys.stderr)
 
+    return 0 if local_restored else 1
+
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
 
