@@ -31,6 +31,7 @@ use hep337dev.iobus.ALL;
 use hep337dev.fmc228.ALL;
 
 entity fmc228_interface is
+  generic (experimental_gate_ack : boolean := false);
   port (
     u : out std_logic_vector(2 downto 0);
     trig_in : in std_logic;
@@ -186,7 +187,10 @@ architecture RTL of fmc228_interface is
     ibusy : in std_logic;
     outevn_number : out std_logic_vector(31 downto 0);
     algorithm : out std_logic_vector(7 downto 0);
-    trigger_counter_out : out unsigned(3 downto 0)
+    trigger_counter_out : out unsigned(3 downto 0);
+    recognized_count : out unsigned(31 downto 0) := (others => '0');
+    admitted_count : out unsigned(31 downto 0) := (others => '0');
+    gate_reset : in std_logic := '0'
   );
   end component;
 
@@ -331,6 +335,7 @@ component peakdata_stream
  end component;
 
 component event_module
+  generic (hold_request : boolean := false);
   port (
   rst : in std_logic;
   clk : in std_logic;
@@ -366,7 +371,9 @@ component event_module
 
   event_module_counter1 : out unsigned(3 downto 0);
   event_module_counter2 : out unsigned(3 downto 0);
-  event_module_counter3 : out unsigned(3 downto 0)
+  event_module_counter3 : out unsigned(3 downto 0);
+  diagnostic_counts : out std_logic_vector(127 downto 0) := (others => '0');
+  event_finished : out std_logic := '0'
     );
 end component;  
 
@@ -406,6 +413,7 @@ end component;
   constant address_trigger_counter : std_logic_vector(15 downto 0) := x"0070";
   constant address_trigger_counter2 : std_logic_vector(15 downto 0) := x"0074";
   constant address_ext_trigger_select : std_logic_vector(15 downto 0) := x"0078";
+  constant address_diag_control : std_logic_vector(15 downto 0) := x"007c";
 
   signal adc_buffer_csr : std_logic_vector(31 downto 0) := x"00000001";
   type adc_buffer_status_t is array(3 downto 0) of std_logic_vector(31 downto 0);
@@ -587,7 +595,49 @@ end component;
   signal event_module_counter2 : unsigned(3 downto 0):= ( others => '0' );
   signal event_module_counter3 : unsigned(3 downto 0):= ( others => '0' );
 
+  signal trigger_recognized, gate_admitted : unsigned(31 downto 0);
+  signal adc_diag, adc_diag_sample : std_logic_vector(95 downto 0);
+  signal readout_diag, readout_diag_sample : std_logic_vector(127 downto 0);
+  signal diag_latched : std_logic_vector(223 downto 0) := (others => '0');
+  signal diag_request, diag_busy, diag_valid : std_logic := '0';
+  signal adc_diag_ready, readout_diag_ready : std_logic;
+  signal gate_busy, gate_reset, event_reset, event_request, event_finished : std_logic;
+
 begin
+
+  adc_diag <= evn_number & std_logic_vector(gate_admitted) & std_logic_vector(trigger_recognized);
+
+  adc_diag_imp : entity work.uem_counter_snapshot
+    generic map (width => 96)
+    port map (
+      source_clk => jesd204_core_clk, bus_clk => busclk, request => diag_request,
+      counts => adc_diag,
+      ready => adc_diag_ready, sample => adc_diag_sample
+    );
+
+  readout_diag_imp : entity work.uem_counter_snapshot
+    generic map (width => 128)
+    port map (
+      source_clk => gbe_stream_clk, bus_clk => busclk, request => diag_request,
+      counts => readout_diag, ready => readout_diag_ready, sample => readout_diag_sample
+    );
+
+  gate_ack_gen : if experimental_gate_ack generate
+    handoff : entity work.uem_gate_handoff
+      port map (
+        trigger_clk => jesd204_core_clk, readout_clk => gbe_stream_clk,
+        reset => adc_buffer_csr(31), gate_done => trigger_output, event_finished => event_finished,
+        gate_busy => gate_busy, gate_reset => gate_reset,
+        readout_reset => event_reset, readout_request => event_request
+      );
+  end generate;
+
+  legacy_gate_gen : if not experimental_gate_ack generate
+    gate_busy <= evn_busy;
+    gate_reset <= '0';
+    event_reset <= adc_buffer_csr(31);
+    event_request <= trigger_output;
+  end generate;
 
   lmk_spi_imp : lmk_spi
   port map (
@@ -692,10 +742,13 @@ begin
     wrdata => wr_data,
     wrdata_raw => wr_data_raw,
     outrst => fifo_rst,
-    ibusy => evn_busy,
+    ibusy => gate_busy,
     outevn_number => evn_number, 
     algorithm => trigger_algorithm,
-    trigger_counter_out => trigger_counter
+    trigger_counter_out => trigger_counter,
+    recognized_count => trigger_recognized,
+    admitted_count => gate_admitted,
+    gate_reset => gate_reset
   );
   
   oself_trig <= trigger_output;
@@ -934,7 +987,7 @@ begin
 
  peakst_imp : peakdata_stream
   port map (
-    rst => adc_buffer_csr(31), --fifo_rst,--
+    rst => event_reset,
     clk => gbe_stream_clk,
     inreq => evn_req2,
     inbusy => '0', --evn_busy2, 
@@ -962,10 +1015,11 @@ begin
   );
 
   ev_imp : event_module
+  generic map (hold_request => experimental_gate_ack)
   port map (
-    rst => adc_buffer_csr(31), --fifo_rst, --
+    rst => event_reset,
     clk  => gbe_stream_clk,
-    intrig  => trigger_output,
+    intrig  => event_request,
     inevntrig => evn_number,
     inevn_submax => evn_submax,
     
@@ -995,7 +1049,9 @@ begin
 
     event_module_counter1 => event_module_counter1, 
     event_module_counter2 => event_module_counter2,
-    event_module_counter3 => event_module_counter3
+    event_module_counter3 => event_module_counter3,
+    diagnostic_counts => readout_diag,
+    event_finished => event_finished
   );
 
   oack <= evn_ack; --oack of fmc228_interface 
@@ -1003,7 +1059,7 @@ begin
   
   process (jesd204_core_clk) begin
     if(jesd204_core_clk'event and jesd204_core_clk='1') then
-        if(wr_data = '1' and evn_busy = '0') then
+        if(wr_data = '1' and gate_busy = '0') then
             fifo_wr <= '1';
         else
             fifo_wr <= '0';
@@ -1055,6 +1111,11 @@ begin
 
   process ( busclk ) begin
     if ( busclk'event and busclk= '1' ) then
+      if diag_busy = '1' and adc_diag_ready = '1' and readout_diag_ready = '1' then
+        diag_latched <= readout_diag_sample & adc_diag_sample;
+        diag_busy <= '0';
+        diag_valid <= '1';
+      end if;
       adc_fd_r <= adc_fd;
       hmc_din_r <= hmc_din;
       lmk_din_r <= lmk_din;
@@ -1121,6 +1182,11 @@ begin
               trigger_mask <= iobus.io_write_data(7 downto 0);
             when address_ext_trigger_select =>
               ext_trigger_select_reg <= iobus.io_write_data(0);
+            when address_diag_control =>
+              if iobus.io_write_data(0) = '1' and diag_busy = '0' then
+                diag_request <= not diag_request;
+                diag_busy <= '1';
+              end if;
             when address_fmc228_trigger_pres =>
               trigger_prescale <= iobus.io_write_data(15 downto 0);
             when address_fmc228_trigger_delay =>
@@ -1177,6 +1243,18 @@ begin
               latched_data <= x"000000" & trigger_mask;
             when address_ext_trigger_select =>
               latched_data <= (0 => ext_trigger_select_reg, others => '0');
+            when address_diag_control =>
+              latched_data <= (0 => diag_busy, 1 => diag_valid, others => '0');
+              if experimental_gate_ack then
+                latched_data(2) <= '1';
+              end if;
+            when x"0080" => latched_data <= diag_latched(31 downto 0);     -- Recognized
+            when x"0084" => latched_data <= diag_latched(63 downto 32);    -- Gates admitted
+            when x"0088" => latched_data <= diag_latched(95 downto 64);    -- Gates completed
+            when x"008c" => latched_data <= diag_latched(127 downto 96);   -- First headers
+            when x"0090" => latched_data <= diag_latched(159 downto 128);  -- Peak requests
+            when x"0094" => latched_data <= diag_latched(191 downto 160);  -- Peak completions
+            when x"0098" => latched_data <= diag_latched(223 downto 192);  -- Final events
             when address_fmc228_trigger_pres =>
               latched_data <= x"0000" & trigger_prescale;
             when address_fmc228_trigger_delay =>

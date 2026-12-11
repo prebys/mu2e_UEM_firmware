@@ -39,7 +39,10 @@ entity adc_trigger is
     ibusy : in std_logic; 
     outevn_number : out std_logic_vector(31 downto 0);
     algorithm : out std_logic_vector(7 downto 0);
-    trigger_counter_out : out unsigned(3 downto 0)
+    trigger_counter_out : out unsigned(3 downto 0);
+    recognized_count : out unsigned(31 downto 0) := (others => '0');
+    admitted_count : out unsigned(31 downto 0) := (others => '0');
+    gate_reset : in std_logic := '0'
   );
 end adc_trigger;
 
@@ -87,12 +90,15 @@ architecture RTL of adc_trigger is
   );
 
   -- signal trig_req_d1   : std_logic := '0';  -- trigger request previous cycle
-  signal trigger_counter : unsigned(3 downto 0) := ( others => '0' );
+  signal admission_counter : unsigned(31 downto 0) := (others => '0');
+  signal trigger_counter : unsigned(31 downto 0) := ( others => '0' );
 
 begin
 
   outevn_number <= std_logic_vector(evn_number);
-  trigger_counter_out <= trigger_counter;
+  trigger_counter_out <= trigger_counter(3 downto 0);
+  recognized_count <= trigger_counter;
+  admitted_count <= admission_counter;
 
   -- process for trigger algorithm
   process ( clk)
@@ -148,11 +154,18 @@ begin
   -- process for delay and trigger generation
   process ( clk ) begin
     if rising_edge(clk) then
-      case delay_state is
+      if gate_reset = '1' then
+        delay_state <= Idle;
+        wrdata <= '0';
+        wrdata_raw <= '0';
+        outrst <= '0';
+      else
+        case delay_state is
       when Idle =>
         wrdata <= '0';
         wrdata_raw <= '0';
         if ( trig_out = '1' and last_trig_out = '0' and ibusy = '0' ) then
+          admission_counter <= admission_counter + 1;
           if ( delay = x"00000000" ) then
             delay_state <= Trigger;
           else
@@ -204,7 +217,8 @@ begin
         evn_number <= evn_number + 1;
         wrdata <= '0';
         delay_state <= Idle;
-      end case;
+        end case;
+      end if;
     end if;
   end process;
 

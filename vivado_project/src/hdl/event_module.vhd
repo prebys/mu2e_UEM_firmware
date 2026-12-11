@@ -23,6 +23,7 @@ use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 
 entity event_module is
+  generic (hold_request : boolean := false);
   port (
     rst : in std_logic;
     clk : in std_logic;
@@ -58,7 +59,9 @@ entity event_module is
 
     event_module_counter1 : out unsigned(3 downto 0);
     event_module_counter2 : out unsigned(3 downto 0);
-    event_module_counter3 : out unsigned(3 downto 0)
+    event_module_counter3 : out unsigned(3 downto 0);
+    diagnostic_counts : out std_logic_vector(127 downto 0) := (others => '0');
+    event_finished : out std_logic := '0'
   );
 end event_module;
 
@@ -69,9 +72,10 @@ architecture Behavioral of event_module is
   signal last_intrig : std_logic := '0';
   signal event_number : unsigned(31 downto 0) := (others => '0');
 
-  signal counter1 : unsigned(3 downto 0) := (others => '0');
-  signal counter2 : unsigned(3 downto 0) := (others => '0');
-  signal counter3 : unsigned(3 downto 0) := (others => '0');
+  signal counter1 : unsigned(31 downto 0) := (others => '0');
+  signal counter2 : unsigned(31 downto 0) := (others => '0');
+  signal counter3 : unsigned(31 downto 0) := (others => '0');
+  signal events_finished : unsigned(31 downto 0) := (others => '0');
 
   constant sub_evn : integer := 100;
   signal count_sub_evn : integer range 0 to sub_evn - 1;
@@ -100,16 +104,26 @@ architecture Behavioral of event_module is
 
 begin
 
+  diagnostic_counts <= std_logic_vector(events_finished & counter3 & counter2 & counter1);
+
   process ( rst, clk )
     variable stat : std_logic_vector(31 downto 0);
   begin
 
-    event_module_counter1 <= counter1;
-    event_module_counter2 <= counter2;
-    event_module_counter3 <= counter3;
+    event_module_counter1 <= counter1(3 downto 0);
+    event_module_counter2 <= counter2(3 downto 0);
+    event_module_counter3 <= counter3(3 downto 0);
 
     if ( clk'event and clk = '1' ) then
+      event_finished <= '0';
       if ( rst = '1' ) then
+          if hold_request then
+            strobe <= '0';
+            wren <= '0';
+            oack <= '0';
+            outreq1 <= '0';
+            outreq2 <= '0';
+          end if;
           obusy <= '0';
           state <= Idle;
           count_sub_evn <= 0;
@@ -125,7 +139,7 @@ begin
           outreq2 <= '0';
           obusy <= '0';
           count_sub_evn <= 0;
-          if ( intrig = '1' and last_intrig='0' and inbusy = '0' ) then
+          if intrig = '1' and (hold_request or last_intrig = '0') and inbusy = '0' then
             state <= SendEventHeader0;
             obusy <= '1';
             oack <= '1';
@@ -325,6 +339,8 @@ begin
           if(inbusy ='0') then
              state <= Idle;
              strobe <= '1';
+             event_finished <= '1';
+             events_finished <= events_finished + 1;
           else
              strobe <= '0';
           end if;
