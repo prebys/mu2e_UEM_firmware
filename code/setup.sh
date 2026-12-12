@@ -1,10 +1,19 @@
 #!/bin/bash
-cd "$(dirname "$(readlink -f "$0")")"
+cd "$(dirname "$(readlink -f "$0")")" || exit 1
+case "$#:${1:-carrier}" in
+	0:carrier|1:carrier|1:original) ;;
+	*) echo "Usage: $0 [carrier|original]" >&2; exit 2 ;;
+esac
 # make clean
 # make
 
-sudo ip link set eth1 mtu 9000
-sudo firewall-cmd --permanent --add-port=48879/udp
+sudo ip link set eth1 mtu 9000 || exit 1
+sudo firewall-cmd --permanent --add-port=48879/udp || exit 1
+
+if [[ ${1:-carrier} == carrier ]]; then
+	ping 192.168.40.245 -c 1 -W 2 || exit 1
+	exec ./setup_fmc228.sh carrier
+fi
 
 
 while true; do
@@ -43,5 +52,5 @@ while true; do
 done
 
 ./amc502_pll 192.168.40.245 < pll_config.txt
-./setup_fmc228.sh
+./setup_fmc228.sh original
 

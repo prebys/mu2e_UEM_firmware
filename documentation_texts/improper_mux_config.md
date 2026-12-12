@@ -1,5 +1,8 @@
 # Standard Bitfiles
 
+These are historical logs from the original setup. For the v29.2 default,
+use the [carrier clock setup](carrier_clock_setup.md).
+
 ## Mux Configuration
 
 The first step of [setup](https://github.com/prebys/mu2e_UEM_firmware/blob/main/code/setup_fmc228.sh) is to run `./amc502_mux 192.168.40.245 < mux_master.txt` which loads [mux_master.txt](https://github.com/prebys/mu2e_UEM_firmware/blob/main/code/mux_master.txt) values using the [mux_master.cc](https://github.com/prebys/mu2e_UEM_firmware/blob/main/code/amc502_mux.cc) program.

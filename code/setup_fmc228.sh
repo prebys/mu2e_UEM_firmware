@@ -1,5 +1,26 @@
 #!/bin/bash
-cat << EOF  |  while read line; do echo "$line" | tee /dev/ttyUSB_FMC228; usleep 200000; done
+cd "$(dirname "$(readlink -f "$0")")" || exit 1
+case "$#:${1:-carrier}" in
+	0:carrier|1:carrier) monitor_setup="" ;;
+	1:original) monitor_setup="setup all" ;;
+	*) echo "Usage: $0 [carrier|original]" >&2; exit 2 ;;
+esac
+
+activate_python() {
+    source /disk2/miniconda3/etc/profile.d/conda.sh && conda activate base
+}
+
+if [[ ${1:-carrier} == carrier ]]; then
+    [[ -x ./amc502_pll ]] || make amc502_pll || exit 1
+    activate_python || exit 1
+    python3 setup_carrier.py || exit 1
+fi
+
+set -o pipefail
+while read line; do
+    echo "$line" | tee /dev/ttyUSB_FMC228 || exit 1
+    usleep 200000 || exit 1
+done << EOF || exit 1
 
 # old "setup_fmc228_begin.sh" file
 
@@ -15,7 +36,7 @@ poke c1000074 c0a82802
 poke c1000078 c001beef
 poke c1000070 40000000
 
-setup all
+$monitor_setup
 freq
 --wspi a0 248 02
 --wspi a0 245 1
@@ -80,6 +101,7 @@ stream 192.168.40.2 48879 off
 EOF
 
 echo "test"
-source /disk2/miniconda3/etc/profile.d/conda.sh
-conda activate base
+if [[ ${1:-carrier} == original ]]; then
+    activate_python || exit 1
+fi
 python3 adc_trigger_settings.py

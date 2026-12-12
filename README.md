@@ -26,11 +26,9 @@ As a potential third method, one can run Vivado in TCL command line mode and pro
 
 ## Configuring FPGA registers for data taking
 
-1. SSH into `mu2euem@mu2euem.dhcp.fnal.gov` (ask someone for device password).
-2. Enter the command `minicomA` to open a minicom terminal window (if you haven't already)
-3. If you push enter a few times, new lines should appear prefixed by `$ ` dollar signs. If nothing happens when you push enter, you need to program the FPGA (see [Programming the FPGA](#programming-the-fpga))
-4. In a second SSH window, navigate to `/disk2/mu2e/mu2e_UEM_firmware/socketudp/`
-5. Run [`./setup.sh`](code/setup.sh). This compiles all the required setup steps from Minh's original document into one script, along with newer recommended settings. Ask someone on the project for the root password. You should also see many of the steps the script is taking being reflected in the `minicomA` window. If they're not, the FPGA may not be properly programmed. Once this step is complete, the FPGA should be fully ready for data taking.
+1. On `mu2euem`, start with the v29.1 FPGA image already loaded. Stop acquisition and close Minicom before setup so the script can read the serial monitor.
+2. From the v29.2 checkout, run [`./code/setup.sh`](code/setup.sh). It selects the carrier's 10 MHz reference for FMC0 and verifies lock before applying the ADC settings.
+3. Wait for `FMC0 carrier reference and loss-of-lock holdover verified` and a successful script exit before starting the receiver. See the [v29.2 setup procedure](documentation_texts/carrier_clock_setup.md) for requirements and rollback.
 
 ## Taking data
 Assuming you've properly [programmed the FPGA](#programming-the-fpga) and [set up the configuration registers](#configuring-fpga-registers-for-data-taking), you can take data using the [`./udp-recv`](socketudp/udp-recv.c) program.
