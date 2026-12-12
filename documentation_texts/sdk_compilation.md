@@ -27,3 +27,27 @@ project to access the project settings changed the project files.
 
 Then load that generated `monitor_amc502_fmc228.elf` file into the Vivado project and reassociate it with the 
 microblaze IP instance.
+
+## Build the selected monitor from a terminal
+
+Use SDK 2016.2 with its MicroBlaze tools on `PATH` and an isolated checkout.
+The Makefile links the repository's standalone 5.5 BSP libraries. If the
+generated `microblaze_I/include` directory is missing, recover it from
+`9914dbef7054b395e90a8649eb0d3a52024a566d`. That archive uses the same hardware
+definition and BSP settings.
+
+```bash
+git archive 9914dbef7054b395e90a8649eb0d3a52024a566d \
+    mu2e_UEM_firmware.sdk/standalone_bsp_0/microblaze_I/include |
+    tar -x --strip-components=2 -C vivado_project/src/sdk/standalone_bsp_0
+cd vivado_project/src/sdk/monitor_amc502/Debug
+make -B -f makefile monitor_amc502_fmc228.elf
+cp monitor_amc502_fmc228.elf ../monitor_amc502_fmc228.elf
+```
+
+The copy goes to the ELF path selected by the Vivado project. For a
+monitor-only image, Vivado 2016.2 UpdateMEM takes the matching routed bitfile
+and its `.mmi`, the new ELF, and processor path `mcs_imp/U0/microblaze_I`.
+Verify the baseline by applying its original ELF and comparing configuration
+payload bytes. After inserting the new ELF, applying the original ELF to a
+scratch copy should reproduce the baseline payload again.

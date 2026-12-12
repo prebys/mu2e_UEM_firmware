@@ -20,17 +20,13 @@ class Board:
         self.commands = []
         self.registers = {}
         self.spi = {}
-        self.rows = {}
-        self.mux_to_read = 0
         self.arp_reads = 0
         self.seconds_reads = 0
         self.sampled_seconds = []
         self.dead_seconds = False
         self.streaming = False
         self.arp = True
-        self.mux_mismatch = False
-        self.nack = False
-        self.bridge_busy_reads = 0
+        self.mux_message = "Clock MUX verified."
         self.locked = True
         self.carrier = True
         self.lane_sync = True
@@ -48,28 +44,11 @@ class Board:
         words = line.split()
         if words[0] == "poke":
             address, value = (int(word, 16) for word in words[1:])
-            if address == 0xc0000004:
-                index, is_read = divmod(value - 0x10b0, 2)
-                if is_read:
-                    self.mux_to_read = index
-                else:
-                    self.rows[index] = b"".join(self.registers[0xc0000100 + offset].to_bytes(4, "little")
-                                                for offset in range(0, 16, 4))
-                self.bridge_busy_reads = 1
-                self.registers[address] = 0x40000000 if self.nack else 0
-            else:
-                self.registers[address] = value
+            self.registers[address] = value
             return ""
         if words[0] == "peek":
             address = int(words[1], 16)
-            if address == 0xc0000004 and self.bridge_busy_reads:
-                self.bridge_busy_reads -= 1
-                value = 0x80000000
-            elif 0xc0000200 <= address <= 0xc000020c:
-                offset = address - 0xc0000200
-                row = self.rows[self.mux_to_read]
-                value = int.from_bytes(row[offset:offset + 4], "little") ^ int(self.mux_mismatch)
-            elif address == setup_carrier.BOARD_SECONDS:
+            if address == setup_carrier.BOARD_SECONDS:
                 self.seconds_reads += 1
                 value = self.seconds
             elif address == 0xc0000000:
@@ -92,6 +71,8 @@ class Board:
             }.get((chip, address), 0))
             label = {"adc0": "ADC0", "adc1": "ADC0", "lmk": "LMK04828", "hmc": "HMC835"}[chip]
             return f"{label} 0x{address:04x} = 0x{value:02x}  (17)$ "
+        if line == "setup mux":
+            return self.mux_message
         if line == "arp":
             self.arp_reads += 1
             if self.arp and self.arp_reads >= 3:
@@ -135,11 +116,9 @@ class SetupCarrierTest(unittest.TestCase):
     def test_one_pass_and_verified_header(self):
         self.run_setup()
         board = self.board
-        self.assertEqual(board.rows, dict(enumerate(setup_carrier.MUX_ROWS)))
         self.assertEqual(
-            [line for line in board.commands if line.startswith(("poke c0000004", "load ", "setup ", "arp ", "stream "))],
-            ["poke c0000004 10b0", "poke c0000004 10b1", "poke c0000004 10b2", "poke c0000004 10b3",
-             "arp 192.168.40.2", "load carrier PLL", "setup lmk", "setup hmc", "setup adc0", "setup adc1",
+            [line for line in board.commands if line.startswith(("load ", "setup ", "arp ", "stream "))],
+            ["setup mux", "arp 192.168.40.2", "load carrier PLL", "setup lmk", "setup hmc", "setup adc0", "setup adc1",
              "stream 192.168.40.2 48879 off"],
         )
         self.assertEqual(board.sampled_seconds, [32, 33, 34])
@@ -170,13 +149,22 @@ class SetupCarrierTest(unittest.TestCase):
                 self.assertEqual(self.header.read_text(), adc_trigger_settings.SETTINGS_UNVERIFIED)
 
     def test_failed_prerequisites_stop_before_pll_load(self):
-        for field, message in (("mux_mismatch", "MUX0 expected"), ("nack", "I2C bridge NACK"),
-                               ("streaming", "stream must be off"), ("arp", "ARP table did not learn")):
+        for field, message in (("streaming", "stream must be off"), ("arp", "ARP table did not learn")):
             with self.subTest(field=field):
                 self.board = Board()
                 setattr(self.board, field, not getattr(self.board, field))
                 with self.assertRaisesRegex(RuntimeError, message):
                     self.run_setup()
+                self.assertNotIn("load carrier PLL", self.board.commands)
+
+    def test_requires_verified_mux_before_arp_or_pll(self):
+        for reply in ("", "MUX0 readback mismatch.", "Clock MUX I2C timeout."):
+            with self.subTest(reply=reply):
+                self.board = Board()
+                self.board.mux_message = reply
+                with self.assertRaisesRegex(RuntimeError, "MUX verification missing"):
+                    self.run_setup()
+                self.assertNotIn("arp 192.168.40.2", self.board.commands)
                 self.assertNotIn("load carrier PLL", self.board.commands)
 
     def test_bad_lock_adc_or_settings_stops_before_ready(self):

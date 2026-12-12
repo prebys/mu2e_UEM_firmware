@@ -14,10 +14,6 @@ BOARD = "192.168.40.245"
 RECEIVER = "192.168.40.2"
 UDP_PORT = 48879
 BOARD_SECONDS = 0xc0000020
-MUX_ROWS = (
-    bytes.fromhex("8b 40 00 00 00 00 00 00 40 88 81 40 88 40 40 40"),
-    bytes.fromhex("40 00 8c 8d 40 00 00 00 00 00 84 00 40 40 80 00"),
-)
 
 
 def wait_until(check, timeout, error):
@@ -26,36 +22,6 @@ def wait_until(check, timeout, error):
         if check():
             return
     raise RuntimeError(error)
-
-
-def wait_bridge(command):
-    deadline = time.monotonic() + 2
-    while time.monotonic() < deadline:
-        status = read_register(command, 0xc0000004, trace=False)
-        if not status & 0x80000000:
-            return status
-    raise RuntimeError("I2C bridge remained busy")
-
-
-def bridge(command, operation):
-    command(f"poke c0000004 {operation:x}")
-    if wait_bridge(command) & 0x40000000:
-        raise RuntimeError(f"I2C bridge NACK for {operation:x}")
-
-
-def set_mux_rows(command):
-    wait_bridge(command)
-    for index, row in enumerate(MUX_ROWS):
-        for offset in range(0, 16, 4):
-            word = int.from_bytes(row[offset:offset + 4], "little")
-            command(f"poke {0xc0000100 + offset:08x} {word:08x}")
-        bridge(command, 0x10b0 + 2 * index)
-        bridge(command, 0x10b1 + 2 * index)
-        observed = b"".join(read_register(command, 0xc0000200 + offset).to_bytes(4, "little")
-                            for offset in range(0, 16, 4))
-        if observed != row:
-            raise RuntimeError(f"MUX{index} expected {row.hex(' ')}, read {observed.hex(' ')}")
-        print(f"MUX{index} verified: {observed.hex(' ')}", flush=True)
 
 
 def clocks_locked(command):
@@ -110,7 +76,8 @@ def configure(command, load_carrier_pll):
     require_stream_off(command)
     adc_trigger_settings.write_settings(adc_trigger_settings.SETTINGS_UNVERIFIED)
 
-    set_mux_rows(command)
+    if not re.search(r"^Clock MUX verified\.\s*$", command("setup mux"), re.MULTILINE):
+        raise RuntimeError("Clock MUX verification missing. Use the v29.3 monitor image.")
     command(f"arp {RECEIVER}")
     arp_entry = re.compile(rf"^\d+[ \t]+{re.escape(RECEIVER)}[ \t]+", re.MULTILINE)
     wait_until(lambda: arp_entry.search(command("arp", trace=False)), 3,

@@ -26,7 +26,7 @@ As a potential third method, one can run Vivado in TCL command line mode and pro
 
 ## Configuring FPGA registers for data taking
 
-1. On `mu2euem`, start with the v29.1 FPGA image already loaded. Stop acquisition and close Minicom before setup so the script can read the serial monitor.
+1. On `mu2euem`, start with the matching v29.3 FPGA image already loaded. Stop acquisition and close Minicom before setup so the script can read the serial monitor.
 2. From the checkout, run [`./code/setup.sh`](code/setup.sh). It selects the carrier's 10 MHz reference for FMC0, then applies and verifies the capture profile.
 3. Wait for `FMC0 carrier reference, holdover and capture settings verified` and a successful exit before starting the receiver. See the [carrier setup procedure](documentation_texts/carrier_clock_setup.md) for requirements and recovery.
 

@@ -357,83 +357,71 @@ int cmd_freq(int argc,const char **argv) {
   return 0;
 }
 
+/* MUX0 preserves the board timing routes. MUX1 routes PLLCLKA (port 4)
+ * to FMC0 CLK2 (port 10) for the carrier 10 MHz reference. */
+static const unsigned int mux_rows[2][4] = {
+  { 0x0000408b, 0x00000000, 0x40818840, 0x40404088 },
+  { 0x8d8c0040, 0x00000040, 0x00840000, 0x00804040 }
+};
+
+static int wait_mux_i2c(unsigned int *status) {
+  unsigned int start = AMC502_CLOCK_TIME;
+  do {
+    *status = AMC502_I2C;
+    if ( (*status & 0x80000000) == 0 ) return 0;
+  } while ( AMC502_CLOCK_TIME - start < 2 );
+  _puts("\r\nClock MUX I2C timeout.\r\n");
+  return 1;
+}
+
+static int mux_i2c_operation(unsigned int operation) {
+  unsigned int status;
+  AMC502_I2C = operation;
+  if ( wait_mux_i2c(&status) ) return 1;
+  if ( status & 0x40000000 ) {
+    _printf("\r\nClock MUX I2C NACK for %04x.\r\n",operation);
+    return 1;
+  }
+  return 0;
+}
+
+static int setup_mux(int mask) {
+  const int mux_bits[2] = { bit_mux0, bit_mux1 };
+  unsigned int status, word;
+  int mux, i, j, mismatch;
+
+  if ( wait_mux_i2c(&status) ) return 1;
+  for ( mux=0; mux<2; mux++ ) {
+    if ( !(mask & mux_bits[mux]) ) continue;
+    for ( i=0; i<4; i++ ) AMC502_I2C_WBUF[i] = mux_rows[mux][i];
+    if ( mux_i2c_operation(0x10b0 + 2*mux) ||
+         mux_i2c_operation(0x10b1 + 2*mux) ) return 1;
+
+    _printf("\r\nMUX%d =",mux);
+    mismatch = 0;
+    for ( i=0; i<4; i++ ) {
+      word = AMC502_I2C_RBUF[i];
+      mismatch |= word != mux_rows[mux][i];
+      for ( j=0; j<4; j++ ) {
+        _putch(' ');
+        _print_hex_byte((word >> (8*j)) & 0xff);
+      }
+    }
+    if ( mismatch ) {
+      _printf("\r\nMUX%d readback mismatch.\r\n",mux);
+      return 1;
+    }
+  }
+  _puts("\r\nClock MUX verified.\r\n");
+  return 0;
+}
+
 int setup_everything(int mask) {
-  unsigned char *p;
   unsigned int word, word1;
   int i, j, lock, nlock;
 
-  if ( mask&bit_mux0 ) {
-    _puts("\r\nSet up 8V54816A clock MUX...");
-    while ( (AMC502_I2C&0x80000000) );
-
-//
-//  output port 0 (TCLKA) <-- port 8 (FPCLKE)
-//  input port 1 (TCLKB)
-//  input port 2 (TCLKC)
-//  input port 3 (TCLKD)
-//  input port 4 (unused - FPCLKA)
-//  input port 5 (unused - FPCLKB)
-//  input port 6 (unused - FPCLKC)
-//  input port 7 (unused - FPCLKD)
-//  input port 8 (FPCLKE - 10 MHz clock)
-//  output port 9 (FPCLKF) <-- port 8 (FPCLKE)
-//  output port 10 (FPCLKG) <-- port 1 (TCLKB)
-//  input port 11 (FPCLKH) <-- clk/trig
-//  output port 12 (FMCEXPA) <-- port 8 (FPCLKE)
-//  input port 13 (FMCEXPB)
-//  input port 14 (FMCEXPC)
-//  input port 15 (FMCEXPD)
-//
-    AMC502_I2C_WBUF[0] = 0x0000408b;
-    AMC502_I2C_WBUF[1] = 0x00000000;
-    AMC502_I2C_WBUF[2] = 0x40818840;
-    AMC502_I2C_WBUF[3] = 0x40404088;
-  
-    AMC502_I2C = 0x10b0;
-    for ( j=0; j<20; j++ );
-  }
-  if ( mask&bit_mux1 ) {
-    while ( (AMC502_I2C&0x80000000) );
-
-    AMC502_I2C_WBUF[0] = 0x8d8c0040; // Port 0 is input (FMCEXPA)
-                                           // Port 12 --> Port 2 (FMCEXPC)
-                                           // Port 13 --> Port 3 (FMCEXPD)
-    AMC502_I2C_WBUF[1] = 0;
-    AMC502_I2C_WBUF[2] = 0;
-    AMC502_I2C_WBUF[3] = 0x00804040; // Port 12 is input (FMC1_CLK0_M2C)
-                                           // Port 13 is input (FMC1_CLK1_M2C)
-                                           // Port 14 is output (FMC1_CLK2_BIDIR) mapped to input port 0
-                                           // Port 15 is input (FMC1_CLK3_BIDIR) (unused)
-
-    AMC502_I2C = 0x10b2;
-    for ( j=0; j<20; j++ );
-  }
-
-  if ( mask&bit_mux0 ) {
-    while ( (AMC502_I2C&0x80000000) );
-
-    AMC502_I2C = 0x10b1;
-    for ( j=0; j<20; j++ );
-    while ( (AMC502_I2C&0x80000000) );
-    _puts("\r\nMUX0 =");
-    p = (unsigned char *)AMC502_I2C_RBUF;
-    for ( i=0; i<16; i++ ) {
-      _putch(' ');
-      _print_hex_byte(p[i]);
-    }
-  }
-  if ( mask&bit_mux1 ) {
-    while ( (AMC502_I2C&0x80000000) );
-    AMC502_I2C = 0x10b3;
-    for ( j=0; j<20; j++ );
-    while ( (AMC502_I2C&0x80000000) );
-    _puts("\r\nMUX1 =");
-    p = (unsigned char *)AMC502_I2C_RBUF;
-    for ( i=0; i<16; i++ ) {
-      _putch(' ');
-      _print_hex_byte(p[i]);
-    }
-  }
+  if ( (mask & (bit_mux0|bit_mux1)) && setup_mux(mask) ) return 1;
+  if ( !(mask & (bit_lmk|bit_hmc|bit_adc0|bit_adc1)) ) return 0;
 
   FMC228_CSR |= 0x120;   //  Turn on the HMC835 PLL device
 
@@ -668,6 +656,9 @@ int cmd_setup(int argc,const char **argv) {
     return 1;
   }
   
+  if ( _strcmp(argv[1],"mux") == 0 ) {
+    bit_mask = bit_mux0|bit_mux1;
+  }
   if ( _strcmp(argv[1],"mux0") == 0 ) {
     bit_mask |= bit_mux0;
   }
@@ -689,7 +680,7 @@ int cmd_setup(int argc,const char **argv) {
   if ( _strcmp(argv[1],"all") == 0 ) {
     bit_mask = bit_mux0|bit_mux1|bit_lmk|bit_hmc|bit_adc0|bit_adc1;
   }
-  return setup_everything(bit_mask);
+  return bit_mask ? setup_everything(bit_mask) : 1;
 }
 
 int cmd_ip(int argc,const char **argv) {
@@ -883,6 +874,7 @@ int cmd_rspi(int argc,const char**argv) {
       _puts("  (");
       _print_int(i);
       _puts(")");
+      _puts("\n\r");
     }
   }
   else if ( _strcmp(argv[1],"hmc") == 0 ) {
@@ -903,6 +895,7 @@ int cmd_rspi(int argc,const char**argv) {
       _puts("  (");
       _print_int(i);
       _puts(")");
+      _puts("\n\r");
     }
   }
   else if ( _strcmp(argv[1],"adc0") == 0 ) {
@@ -924,6 +917,7 @@ int cmd_rspi(int argc,const char**argv) {
       _puts("  (");
       _print_int(i);
       _puts(")");
+      _puts("\n\r");
 
     }
   }
@@ -946,6 +940,7 @@ int cmd_rspi(int argc,const char**argv) {
       _puts("  (");
       _print_int(i);
       _puts(")");
+      _puts("\n\r");
     }
   }
 
@@ -978,6 +973,7 @@ int cmd_wspi(int argc,const char **argv) {
       _puts("  (");
       _print_int(i);
       _puts(")");
+      _puts("\n\r");
     }
   }
   else if ( _strcmp(argv[1],"adc0") == 0 ) {
@@ -995,6 +991,7 @@ int cmd_wspi(int argc,const char **argv) {
       _puts("  (");
       _print_int(i);
       _puts(")");
+      _puts("\n\r");
     }
   }
   else if ( _strcmp(argv[1],"adc1") == 0 ) {
@@ -1012,6 +1009,7 @@ int cmd_wspi(int argc,const char **argv) {
       _puts("  (");
       _print_int(i);
       _puts(")");
+      _puts("\n\r");
     }
   }
   return 0;
@@ -1325,7 +1323,8 @@ int cmd_xping(int argc,const char **argv) {
 }
 
 void print_version() {
-  __puts("\n\rPurdue debug monitor 1.00 - AMC502+XAUI+FMC228(1) version.\n\r");
+  __puts("\n\rPurdue debug monitor 1.02 - AMC502+XAUI+FMC228(1) version.\n\r");
+  __puts("Built from monitor_amc502_fmc228.c\n\r");
   __puts("Built " __DATE__ " " __TIME__"\n\r\n\r");
 }
 
@@ -1349,7 +1348,7 @@ struct s_cmd cmds[] = {
   { "ntp", " <addr>", cmd_ntp },
   { "send", " <addr> <port>", cmd_send },
   { "stream", " <addr> <port> [on|off]", cmd_stream },
-  { "setup", "{mux0|mux1|lmk|hmc|adc0|adc1|all}", cmd_setup },
+  { "setup", "{mux|mux0|mux1|lmk|hmc|adc0|adc1|all}", cmd_setup },
   { "count", "[<chan>]", cmd_count },
   { "pll", "", cmd_pll },
   { "rspi", "{lmk|hmc|adc0|adc1} <addr>", cmd_rspi },
