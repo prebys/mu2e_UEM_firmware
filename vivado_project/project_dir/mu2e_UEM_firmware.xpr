@@ -517,6 +517,13 @@
           <Attr Name="UsedIn" Val="simulation"/>
         </FileInfo>
       </File>
+      <File Path="$PPRDIR/../src/hdl/uem_raw_readout.vhd">
+        <FileInfo>
+          <Attr Name="Library" Val="hep337dev"/>
+          <Attr Name="UsedIn" Val="synthesis"/>
+          <Attr Name="UsedIn" Val="simulation"/>
+        </FileInfo>
+      </File>
       <File Path="$PPRDIR/../src/hdl/top_fmc228_pcie.vhd">
         <FileInfo>
           <Attr Name="ImportPath" Val="$PPRDIR/../mu2e_monitor_firmware_original/mu2e_monitor_firmware_original/firmware_New_v2/mu2e_1.srcs/sources_1/top_fmc228_pcie.vhd"/>

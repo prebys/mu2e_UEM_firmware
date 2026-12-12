@@ -61,7 +61,9 @@ entity event_module is
     event_module_counter2 : out unsigned(3 downto 0);
     event_module_counter3 : out unsigned(3 downto 0);
     diagnostic_counts : out std_logic_vector(127 downto 0) := (others => '0');
-    event_finished : out std_logic := '0'
+    event_finished : out std_logic := '0';
+    raw_enabled : in std_logic := '0';
+    packet_wait : in std_logic := '0'
   );
 end event_module;
 
@@ -91,7 +93,7 @@ architecture Behavioral of event_module is
                     SendFmcNumber,
                     SendEvnTrig,
                     SendEvnNumber,
-                    -- SendDataRaw,
+                    SendDataRaw,
                     SendDataPeak,
                     --SendMinBegin,
                     SendEventEndSub,
@@ -105,6 +107,7 @@ architecture Behavioral of event_module is
 begin
 
   diagnostic_counts <= std_logic_vector(events_finished & counter3 & counter2 & counter1);
+  outbusy1 <= inbusy;
 
   process ( rst, clk )
     variable stat : std_logic_vector(31 downto 0);
@@ -127,7 +130,6 @@ begin
           obusy <= '0';
           state <= Idle;
           count_sub_evn <= 0;
-          outbusy1<='0';
           outbusy2<='0';
       else
         last_intrig <= intrig;
@@ -154,7 +156,7 @@ begin
           even_clock <= not even_clock;
           count_sub_evn <= 0;
           --if(intrig ='0') then    
-          if(inbusy ='0') then      
+          if inbusy = '0' and packet_wait = '0' then
             counter1 <= counter1 + 1;
              wren <= '1';
              dout <= x"ffffffff";
@@ -170,7 +172,7 @@ begin
           even_clock <= not even_clock;
           --count_sub_evn <= count_sub_evn + 1;
           --if(intrig ='0') then
-          if(inbusy = '0') then
+          if inbusy = '0' and (count_sub_evn = 0 or packet_wait = '0') then
              wren <= '1';
              dout <= x"ffffff00";
              event_number <= event_number + 1;
@@ -219,39 +221,26 @@ begin
               counter2 <= counter2 + 1;
               wren <= '1';
               dout <= std_logic_vector(event_number);
-              state <= SendDataPeak;
-              -- outreq1 <= '1';  -- request for ADC data
-              outreq2 <= '1';  -- request for peak data
+              if raw_enabled = '1' and count_sub_evn = 0 then
+                state <= SendDataRaw;
+                outreq1 <= '1';
+              else
+                state <= SendDataPeak;
+                outreq2 <= '1';
+              end if;
           else
                  wren <='0';
           end if;
           
-      --  when SendDataRaw =>
-      --     if(inbusy='0') then
-      --         outbusy1 <='0';
-      --    else
-      --         outbusy1 <='1';
-      --    end if;
-                      
-      --      if (inwr1 = '1') then
-      --        dout <= datain1;
-      --        wren <= '1';
-      --      else
-      --        wren <= '0';
-      --      end if;
-      --      even_clock <= not even_clock;
-      --      strobe <= '0';
-      --      if ( done1 = '1' ) then
-      --        outreq1 <= '0';
-      --        outreq2 <= '1';
-      --        wren <= '0';
-      --        state <= SendDataPeak;
-      --      else
-      --        state <= SendDataRaw;
-      --      end if; 
-
- 
- 
+       when SendDataRaw =>
+          wren <= inwr1 and not inbusy;
+          dout <= datain1;
+          strobe <= '0';
+          if done1 = '1' then
+            outreq1 <= '0';
+            outreq2 <= '1';
+            state <= SendDataPeak;
+          end if;
           
        when SendDataPeak =>
           outreq1 <= '0';

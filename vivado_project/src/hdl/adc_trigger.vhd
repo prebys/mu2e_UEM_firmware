@@ -42,7 +42,8 @@ entity adc_trigger is
     trigger_counter_out : out unsigned(3 downto 0);
     recognized_count : out unsigned(31 downto 0) := (others => '0');
     admitted_count : out unsigned(31 downto 0) := (others => '0');
-    gate_reset : in std_logic := '0'
+    gate_reset : in std_logic := '0';
+    gate_accept : out std_logic := '0'
   );
 end adc_trigger;
 
@@ -92,6 +93,7 @@ architecture RTL of adc_trigger is
   -- signal trig_req_d1   : std_logic := '0';  -- trigger request previous cycle
   signal admission_counter : unsigned(31 downto 0) := (others => '0');
   signal trigger_counter : unsigned(31 downto 0) := ( others => '0' );
+  signal accepting : std_logic;
 
 begin
 
@@ -99,6 +101,9 @@ begin
   trigger_counter_out <= trigger_counter(3 downto 0);
   recognized_count <= trigger_counter;
   admitted_count <= admission_counter;
+  accepting <= '1' when delay_state = Idle and gate_reset = '0' and
+                       trig_out = '1' and last_trig_out = '0' and ibusy = '0' else '0';
+  gate_accept <= accepting;
 
   -- process for trigger algorithm
   process ( clk)
@@ -164,7 +169,7 @@ begin
       when Idle =>
         wrdata <= '0';
         wrdata_raw <= '0';
-        if ( trig_out = '1' and last_trig_out = '0' and ibusy = '0' ) then
+        if accepting = '1' then
           admission_counter <= admission_counter + 1;
           if ( delay = x"00000000" ) then
             delay_state <= Trigger;
