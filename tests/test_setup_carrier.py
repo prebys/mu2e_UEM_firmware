@@ -1,94 +1,207 @@
-"""Exercise the carrier sequence with monitor replies and no hardware."""
+"""Replay post-programming setup through a fake v29.1 monitor."""
 
+import contextlib
+import io
 import sys
+import tempfile
 import unittest
 from itertools import count
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "code"))
-from setup_carrier import configure
+import adc_trigger_settings
+import setup_carrier
+from fmc228_monitor import open_monitor
+
+
+class Board:
+    def __init__(self):
+        self.commands = []
+        self.registers = {}
+        self.spi = {}
+        self.rows = {}
+        self.mux_to_read = 0
+        self.arp_reads = 0
+        self.seconds_reads = 0
+        self.sampled_seconds = []
+        self.dead_seconds = False
+        self.streaming = False
+        self.arp = True
+        self.mux_mismatch = False
+        self.nack = False
+        self.bridge_busy_reads = 0
+        self.locked = True
+        self.carrier = True
+        self.lane_sync = True
+        self.jesd_ready = True
+        self.corrupt_setting = False
+        self.delayed_bad_rate = None
+        self.reply_destination = "0.0.0.0 0-->0"
+
+    @property
+    def seconds(self):
+        return 30 + (0 if self.dead_seconds else self.seconds_reads // 4)
+
+    def command(self, line, *, trace=True):
+        self.commands.append(line)
+        words = line.split()
+        if words[0] == "poke":
+            address, value = (int(word, 16) for word in words[1:])
+            if address == 0xc0000004:
+                index, is_read = divmod(value - 0x10b0, 2)
+                if is_read:
+                    self.mux_to_read = index
+                else:
+                    self.rows[index] = b"".join(self.registers[0xc0000100 + offset].to_bytes(4, "little")
+                                                for offset in range(0, 16, 4))
+                self.bridge_busy_reads = 1
+                self.registers[address] = 0x40000000 if self.nack else 0
+            else:
+                self.registers[address] = value
+            return ""
+        if words[0] == "peek":
+            address = int(words[1], 16)
+            if address == 0xc0000004 and self.bridge_busy_reads:
+                self.bridge_busy_reads -= 1
+                value = 0x80000000
+            elif 0xc0000200 <= address <= 0xc000020c:
+                offset = address - 0xc0000200
+                row = self.rows[self.mux_to_read]
+                value = int.from_bytes(row[offset:offset + 4], "little") ^ int(self.mux_mismatch)
+            elif address == setup_carrier.BOARD_SECONDS:
+                self.seconds_reads += 1
+                value = self.seconds
+            elif address == 0xc0000000:
+                value = 0x4c000000
+            elif address in (0xcf000020, 0xcf000024):
+                value = 0x80000000 | int(not self.jesd_ready)
+            else:
+                value = self.registers.get(address, 0)
+                if self.corrupt_setting and address == 0xcf000044:
+                    value ^= 1
+            return f"{address:08x} = {value:08x}"
+        if words[0] == "wspi":
+            self.spi[words[1], int(words[2], 16)] = int(words[3], 16)
+            return ""
+        if words[0] == "rspi":
+            chip, address = words[1], int(words[2], 16)
+            value = self.spi.get((chip, address), {
+                ("lmk", 0x182): 0x02 if self.locked else 0x04,
+                ("lmk", 0x183): 0x06, ("lmk", 0x188): 0x00, ("hmc", 0x12): 0x1f,
+            }.get((chip, address), 0))
+            label = {"adc0": "ADC0", "adc1": "ADC0", "lmk": "LMK04828", "hmc": "HMC835"}[chip]
+            return f"{label} 0x{address:04x} = 0x{value:02x}  (17)$ "
+        if line == "arp":
+            self.arp_reads += 1
+            if self.arp and self.arp_reads >= 3:
+                return "7   192.168.40.2   68:05:ca:43:84:d2   0"
+            return "arp csr = 01080807"
+        if line == "stream":
+            return f"{self.reply_destination} {'on' if self.streaming else 'off'}"
+        if line.startswith("stream "):
+            self.reply_destination = "192.168.40.2 49173-->48879"
+            return ""
+        if line.startswith("setup adc"):
+            return "Lane sync: [17]" if self.lane_sync else "Check clock input: 0x00"
+        if line == "freq":
+            self.sampled_seconds.append(self.seconds)
+            if self.carrier and len(self.sampled_seconds) != self.delayed_bad_rate:
+                return "bcoclk* : 40.1616 MHz\ndclkout0 : 250.10101 MHz\ndclkout2 : 250.10102 MHz"
+            return "bcoclk* : 40.1 MHz\ndclkout0 : 250.3 MHz\ndclkout2 : 250.3 MHz"
+        if line == "ip":
+            return "ip addr 192.168.40.245 netmask 255.255.255.0 gw 192.168.40.1"
+        if line in ("setup lmk", "setup hmc", "arp 192.168.40.2"):
+            return ""
+        raise AssertionError(f"Unexpected command: {line}")
 
 
 class SetupCarrierTest(unittest.TestCase):
-    def run_setup(self, *, locked=2, carrier=True, mismatch=False, streaming=False, arp=True):
-        commands = []
-        table = {}
-        observed = {}
-        phase = None
-        self.commands = commands
-        self.mux_written = observed
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        directory = stack.enter_context(tempfile.TemporaryDirectory())
+        self.header = Path(directory) / "current_adc_settings.txt"
+        self.header.write_text("Prior settings\n")
+        stack.enter_context(patch.object(adc_trigger_settings, "SETTINGS_FILE", self.header))
+        ticks = count()
+        stack.enter_context(patch("setup_carrier.time.monotonic", side_effect=lambda: next(ticks) / 32))
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        self.board = Board()
 
-        def command(line):
-            nonlocal phase
-            commands.append(line)
-            if line.startswith("poke c000010"):
-                _, address, value = line.split()
-                table[int(address, 16) - 0xc0000100] = int(value, 16)
-                return ""
-            if line.startswith("poke c0000004 "):
-                operation = int(line.split()[-1], 16)
-                index = (operation - 0x10b0) // 2
-                if operation % 2 == 0:
-                    observed[index] = b"".join(table[offset].to_bytes(4, "little")
-                                               for offset in range(0, 16, 4))
-                else:
-                    phase = index
-                return ""
-            if line.startswith("peek c000020"):
-                address = int(line.split()[1], 16)
-                offset = address - 0xc0000200
-                value = int.from_bytes(observed[phase][offset:offset + 4], "little")
-                return f"{address:x} = {value ^ int(mismatch):08x}"
-            replies = {
-                "ip": "ip addr 192.168.40.245 netmask 255.255.255.0 gw 192.168.40.1",
-                "stream": f"192.168.40.2 49173-->48879 {'on' if streaming else 'off'}",
-                "arp": "7   192.168.40.2   68:05:ca:43:84:d2   0" if arp else "arp csr = 01080807",
-                "peek c0000000": "c0000000 = 4c000000",
-                "peek c0000004": "c0000004 = 00000000",
-                "peek cf000020": "cf000020 = 80000000",
-                "peek cf000024": "cf000024 = 80000000",
-                "rspi hmc 12": "HMC835 0x12 = 0x0000001f",
-                "rspi lmk 182": f"LMK04828 0x0182 = 0x{locked:02x}",
-                "rspi lmk 183": "LMK04828 0x0183 = 0x06",
-                "rspi lmk 188": "LMK04828 0x0188 = 0x00",
-                "rspi lmk 150": "LMK04828 0x0150 = 0x13",
-                "freq": ("bcoclk* : 40.1616 MHz\ndclkout0 : 250.10101 MHz\ndclkout2 : 250.10102 MHz"
-                         if carrier else "bcoclk* : 40.1 MHz\ndclkout0 : 250.3 MHz\ndclkout2 : 250.3 MHz"),
-            }
-            if line.startswith(("setup ", "arp ", "wspi ")):
-                return ""
-            return replies[line]
+    def run_setup(self):
+        setup_carrier.configure(self.board.command, lambda: self.board.commands.append("load carrier PLL"))
 
-        with patch("setup_carrier.time.sleep"), patch("setup_carrier.time.monotonic", side_effect=count()):
-            configure(command, lambda: commands.append("load carrier PLL"))
-
-    def test_one_pass_and_holdover(self):
+    def test_one_pass_and_verified_header(self):
         self.run_setup()
-        self.assertEqual(self.mux_written[0], bytes.fromhex("8b 40 00 00 00 00 00 00 40 88 81 40 88 40 40 40"))
-        self.assertEqual(self.mux_written[1], bytes.fromhex("40 00 8c 8d 40 00 00 00 00 00 84 00 40 40 80 00"))
+        board = self.board
+        self.assertEqual(board.rows, dict(enumerate(setup_carrier.MUX_ROWS)))
         self.assertEqual(
-            [line for line in self.commands if line.startswith(("poke c0000004", "load ", "setup ", "wspi "))],
+            [line for line in board.commands if line.startswith(("poke c0000004", "load ", "setup ", "arp ", "stream "))],
             ["poke c0000004 10b0", "poke c0000004 10b1", "poke c0000004 10b2", "poke c0000004 10b3",
-             "load carrier PLL", "setup lmk", "setup hmc", "setup adc0", "setup adc1", "wspi lmk 150 13"],
+             "arp 192.168.40.2", "load carrier PLL", "setup lmk", "setup hmc", "setup adc0", "setup adc1",
+             "stream 192.168.40.2 48879 off"],
         )
-        self.assertEqual(self.commands.count("freq"), 4)
+        self.assertEqual(board.sampled_seconds, [32, 33, 34])
+        setting_writes = [line.rsplit(" ", 1)[0] for line in board.commands
+                          if line.startswith(("poke cf", "wspi ")) and " 008 " not in line]
+        self.assertCountEqual(setting_writes, set(setting_writes))
+        self.assertEqual(board.registers[0xcf00003c], 0xfe)
+        self.assertEqual(board.registers[0xcf000044], 0x11e1a300)
+        self.assertEqual(board.spi["adc0", 0x245], 1)
+        self.assertEqual(board.spi["adc1", 0x245], 1)
+        self.assertEqual(board.spi["adc1", 0x008], 3)
+        self.assertEqual(board.spi["lmk", 0x150], 0x13)
+        self.assertIn("Peakfinding Length: 300000000", self.header.read_text())
+
+    def test_bad_window_resets_streak(self):
+        self.board.delayed_bad_rate = 2
+        self.run_setup()
+        self.assertEqual(self.board.sampled_seconds, [32, 33, 34, 35, 36])
+
+    def test_wrong_or_frozen_clock_does_not_enable_holdover(self):
+        for field in ("carrier", "dead_seconds"):
+            with self.subTest(field=field):
+                self.board = Board()
+                setattr(self.board, field, not getattr(self.board, field))
+                with self.assertRaisesRegex(RuntimeError, "did not settle at the carrier rate"):
+                    self.run_setup()
+                self.assertNotIn(("lmk", 0x150), self.board.spi)
+                self.assertEqual(self.header.read_text(), adc_trigger_settings.SETTINGS_UNVERIFIED)
 
     def test_failed_prerequisites_stop_before_pll_load(self):
-        for options, message in (({"mismatch": True}, "MUX0 expected"),
-                                 ({"streaming": True}, "UDP streaming must be off"),
-                                 ({"arp": False}, "ARP table did not learn")):
-            with self.subTest(options=options):
+        for field, message in (("mux_mismatch", "MUX0 expected"), ("nack", "I2C bridge NACK"),
+                               ("streaming", "stream must be off"), ("arp", "ARP table did not learn")):
+            with self.subTest(field=field):
+                self.board = Board()
+                setattr(self.board, field, not getattr(self.board, field))
                 with self.assertRaisesRegex(RuntimeError, message):
-                    self.run_setup(**options)
-                self.assertNotIn("load carrier PLL", self.commands)
+                    self.run_setup()
+                self.assertNotIn("load carrier PLL", self.board.commands)
 
-    def test_loss_of_lock_or_local_fallback_stops_before_holdover_write(self):
-        for options in ({"locked": 0}, {"carrier": False}):
-            with self.subTest(options=options):
-                with self.assertRaisesRegex(RuntimeError, "did not settle at the carrier rate"):
-                    self.run_setup(**options)
-                self.assertNotIn("wspi lmk 150 13", self.commands)
+    def test_bad_lock_adc_or_settings_stops_before_ready(self):
+        for field, message in (("locked", "did not lock"), ("lane_sync", "did not initialize"),
+                               ("corrupt_setting", "setting did not verify"), ("jesd_ready", "not ready")):
+            with self.subTest(field=field):
+                self.board = Board()
+                setattr(self.board, field, not getattr(self.board, field))
+                with self.assertRaisesRegex(RuntimeError, message):
+                    self.run_setup()
+                self.assertEqual(self.header.read_text(), adc_trigger_settings.SETTINGS_UNVERIFIED)
+
+
+class MonitorTest(unittest.TestCase):
+    def test_waits_for_the_echo_and_complete_prompt(self):
+        from unittest.mock import MagicMock
+
+        fake_serial = MagicMock()
+        port = fake_serial.Serial.return_value.__enter__.return_value
+        port.read.side_effect = [b"$ ", b"wspi adc1 245 1\r\n\r", b"ADC1 0x0245 <-- 0x01 (17)$", b" "]
+        with patch.dict(sys.modules, serial=fake_serial), contextlib.redirect_stdout(io.StringIO()):
+            with open_monitor() as monitor:
+                self.assertTrue(monitor("wspi adc1 245 1").endswith("(17)$ "))
+        port.write.assert_called_once_with(b"wspi adc1 245 1\r")
+        self.assertEqual(port.read.call_count, 4)
 
 
 if __name__ == "__main__":

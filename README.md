@@ -27,8 +27,8 @@ As a potential third method, one can run Vivado in TCL command line mode and pro
 ## Configuring FPGA registers for data taking
 
 1. On `mu2euem`, start with the v29.1 FPGA image already loaded. Stop acquisition and close Minicom before setup so the script can read the serial monitor.
-2. From the v29.2 checkout, run [`./code/setup.sh`](code/setup.sh). It selects the carrier's 10 MHz reference for FMC0 and verifies lock before applying the ADC settings.
-3. Wait for `FMC0 carrier reference and loss-of-lock holdover verified` and a successful script exit before starting the receiver. See the [v29.2 setup procedure](documentation_texts/carrier_clock_setup.md) for requirements and rollback.
+2. From the checkout, run [`./code/setup.sh`](code/setup.sh). It selects the carrier's 10 MHz reference for FMC0, then applies and verifies the capture profile.
+3. Wait for `FMC0 carrier reference, holdover and capture settings verified` and a successful exit before starting the receiver. See the [carrier setup procedure](documentation_texts/carrier_clock_setup.md) for requirements and recovery.
 
 ## Taking data
 Assuming you've properly [programmed the FPGA](#programming-the-fpga) and [set up the configuration registers](#configuring-fpga-registers-for-data-taking), you can take data using the [`./udp-recv`](socketudp/udp-recv.c) program.
@@ -72,7 +72,7 @@ Inside the Python file at the top in the first few lines are various configurati
 - RF6 Trigger → Scope 4
 
 #### Configurable bit options and their current settings:
-Following are the configurable setting registers for the FPGA operation. Their addresses are defined in the [fmc228_interface.vhd](https://github.com/prebys/mu2e_UEM_firmware/blob/ada1936a3941501a399a5fa5aaa5d0d2bbe46b55/mu2e_UEM_firmware.srcs/sources_1/fmc228_interface.vhd#L366-L396) file, and can be set by using the `poke` command in the `minicomA` window, or by modifying the setup scripts. Currently, these are all set in the [code/setup_fmc228.sh](code/setup_fmc228.sh) file, which is called by the overall [code/setup.sh](code/setup.sh) file, so unless you want to explicitly change a setting, you don't need to manual set all these configuations. 
+Use [code/adc_trigger_settings.py](code/adc_trigger_settings.py) to configure the FPGA and ADC settings. The register values below are examples from earlier runs. Running [code/setup.sh](code/setup.sh) applies and reads back that profile after the clock and ADCs are initialized. See [carrier clock setup](documentation_texts/carrier_clock_setup.md) for the full procedure.
 - `cf00003c` = `0x7f` (accelerator trigger, using “trigger in” input)
 - `cf000044` = `0x7fcad80` (trigger time offset)
   - How long to wait after trigger to start taking data; shorter time means more events happen more quickly

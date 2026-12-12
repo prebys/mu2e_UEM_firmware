@@ -1,7 +1,7 @@
 # Standard Bitfiles
 
-These are historical logs from the original setup. For the v29.2 default,
-use the [carrier clock setup](carrier_clock_setup.md).
+These are historical logs from the original setup. For the current procedure,
+see [carrier clock setup](carrier_clock_setup.md).
 
 ## Mux Configuration
 
