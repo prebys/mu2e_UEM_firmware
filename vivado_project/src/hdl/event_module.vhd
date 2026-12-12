@@ -82,10 +82,6 @@ architecture Behavioral of event_module is
   constant sub_evn : integer := 100;
   signal count_sub_evn : integer range 0 to sub_evn - 1;
 
-  constant max_sub : integer := to_integer(unsigned(inevn_submax));  
-  
-
-  
   type state_t is ( Idle,
                     SendEventHeader0,
                     SendEventHeader1,
@@ -287,7 +283,7 @@ begin
         when SendSubEvnCheck =>
           wren <= '0';
           strobe <= '0';
-          if(count_sub_evn = max_sub) then
+          if to_unsigned(count_sub_evn, inevn_submax'length) = unsigned(inevn_submax) then
           --if(count_sub_evn = 10) then
           --if(count_sub_evn = 5) then
                 state <= SendEventEnd;
