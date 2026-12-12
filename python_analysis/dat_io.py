@@ -2,6 +2,7 @@ import os
 import sys
 from datetime import datetime
 
+from python_analysis.event_utils import iter_event_matches
 from python_analysis.hex_check_config import config
 
 
@@ -53,14 +54,15 @@ def read_data_file(dir_name, file_name) -> tuple[bytes, datetime, list[str]]:
         file_creation_date = datetime.fromtimestamp(os.path.getctime(file.name))
 
     if len(binary_data) % 4 != 0:
-        pattern = b'\xff\xff\xff\xff\x00\xff\xff\xff\xf4\xf3\xf2\xf1'
-        last_match = binary_data.rfind(pattern)
-        if last_match != -1:
-            cut_len = len(binary_data) - last_match
+        last_end = 0
+        for _, end in iter_event_matches(binary_data):
+            last_end = end
+        if 0 < last_end < len(binary_data):
+            cut_len = len(binary_data) - last_end
             full_len = len(binary_data)
-            binary_data = binary_data[:last_match]
+            binary_data = binary_data[:last_end]
             print(
-                f"⚠️⚠️ Truncated binary data to last valid event start at index {last_match}. "
+                f"⚠️⚠️ Truncated binary data after the last complete event at index {last_end}. "
                 f"Cut last {cut_len / full_len * 100:.2f}% of data. ⚠️⚠️")
 
     return binary_data, file_creation_date, headers

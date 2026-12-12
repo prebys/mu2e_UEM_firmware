@@ -34,6 +34,8 @@ class Board:
         self.corrupt_setting = False
         self.delayed_bad_rate = None
         self.reply_destination = "0.0.0.0 0-->0"
+        self.raw_supported = False
+        self.raw_pending = False
 
     @property
     def seconds(self):
@@ -45,6 +47,8 @@ class Board:
         if words[0] == "poke":
             address, value = (int(word, 16) for word in words[1:])
             self.registers[address] = value
+            if address == adc_trigger_settings.RAW_CONTROL:
+                self.raw_pending = True
             return ""
         if words[0] == "peek":
             address = int(words[1], 16)
@@ -55,6 +59,11 @@ class Board:
                 value = 0x4c000000
             elif address in (0xcf000020, 0xcf000024):
                 value = 0x80000000 | int(not self.jesd_ready)
+            elif address == adc_trigger_settings.RAW_CONTROL and self.raw_supported:
+                value = adc_trigger_settings.RAW_CONTROL_SIGNATURE | self.registers.get(address, 0)
+                if self.raw_pending:
+                    value |= adc_trigger_settings.RAW_CONTROL_BUSY
+                    self.raw_pending = False
             else:
                 value = self.registers.get(address, 0)
                 if self.corrupt_setting and address == 0xcf000044:
@@ -132,6 +141,36 @@ class SetupCarrierTest(unittest.TestCase):
         self.assertEqual(board.spi["adc1", 0x008], 3)
         self.assertEqual(board.spi["lmk", 0x150], 0x13)
         self.assertIn("Peakfinding Length: 300000000", self.header.read_text())
+        self.assertNotIn("Raw ADC Enabled:", self.header.read_text())
+
+    def test_raw_capable_setup_disarms_and_records_the_verified_window(self):
+        self.board.raw_supported = True
+        self.board.registers[adc_trigger_settings.RAW_CONTROL] = 7
+        self.run_setup()
+        self.assertEqual(adc_trigger_settings.read_raw_settings(self.board.command),
+                         adc_trigger_settings.RawCaptureSettings(False, 0, 0, 1))
+        self.assertIn("Raw Data Length: 0\n", self.header.read_text())
+        self.assertIn("Raw ADC Enabled: 0\n", self.header.read_text())
+        self.assertIn("Raw ADC Groups: 1\n", self.header.read_text())
+
+    def test_raw_limit_checked_and_control_committed_after_window(self):
+        self.board.raw_supported = True
+        self.board.registers.update({adc_trigger_settings.PEAK_HEIGHT_LIMIT: 99,
+                                     adc_trigger_settings.PEAK_AREA_LIMIT: 299})
+        expected = adc_trigger_settings.RawCaptureSettings(True, 3, 17, 192)
+        for groups, streaming, message in ((193, False, "exceed the packet budget"),
+                                            (192, True, "stream must be off")):
+            self.board.streaming = streaming
+            with self.assertRaisesRegex((ValueError, RuntimeError), message):
+                adc_trigger_settings.configure_raw(self.board.command, enabled=True, channel=3,
+                                                   start_tick=17, groups=groups)
+            self.assertFalse(any(line.startswith("poke ") for line in self.board.commands))
+        self.board.streaming = False
+        actual = adc_trigger_settings.configure_raw(self.board.command, enabled=True, channel=3,
+                                                   start_tick=17, groups=192)
+        self.assertEqual(actual, expected)
+        self.assertEqual([line for line in self.board.commands if line.startswith("poke ")],
+                         ["poke cf0000a0 11", "poke cf000048 c0", "poke cf00009c 7"])
 
     def test_bad_window_resets_streak(self):
         self.board.delayed_bad_rate = 2

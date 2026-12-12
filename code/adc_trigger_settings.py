@@ -1,7 +1,11 @@
 """Apply the capture profile after the FMC228 chips and links are initialized."""
 
+from __future__ import annotations
+
 import os
 import sys
+import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from fmc228_monitor import open_monitor, read_register, read_spi, require_stream_off
@@ -11,7 +15,10 @@ from fmc228_monitor import open_monitor, read_register, read_spi, require_stream
 trigger_setting = "FE"  # 7F external trigger, FE one fast detect, FD two fast detects
 trigger_delay = 0x11E1A300  # peakfinding gate register
 n_subevn = 100
-waveform_length = 0  # waveform packets per subevent
+waveform_length = 0  # Requested raw groups minus one, for the legacy register convention.
+raw_adc_enabled = False
+raw_adc_channel = 0
+raw_adc_first_tick = 0
 peakfinding_thr = -100
 n_peaks = 50
 
@@ -40,6 +47,86 @@ peakarea_count = n_peaks * 6
 
 SETTINGS_FILE = Path(__file__).resolve().parent.parent / "socketudp/current_adc_settings.txt"
 SETTINGS_UNVERIFIED = "FMC228 capture settings need setup and readback before taking data.\n"
+RAW_CONTROL = 0xcf00009c
+RAW_FIRST_TICK = 0xcf0000a0
+RAW_GROUPS = 0xcf000048
+RAW_CONTROL_SIGNATURE = 0x52410000
+RAW_CONTROL_BUSY = 8
+PEAK_HEIGHT_LIMIT = 0xcf000054
+PEAK_AREA_LIMIT = 0xcf000058
+
+
+@dataclass(frozen=True)
+class RawCaptureSettings:
+    enabled: bool
+    channel: int
+    start_tick: int
+    groups: int
+
+    def metadata(self):
+        return {
+            "Raw Data Length": self.groups - 1,
+            "Raw ADC Enabled": int(self.enabled),
+            "Raw ADC Channel": self.channel,
+            "Raw ADC First Tick": self.start_tick,
+            "Raw ADC Groups": self.groups,
+        }
+
+
+def _read_raw_control(command):
+    deadline = time.monotonic() + 1
+    while True:
+        value = read_register(command, RAW_CONTROL)
+        if value & 0xfffffff0 != RAW_CONTROL_SIGNATURE:
+            return None
+        if not value & RAW_CONTROL_BUSY:
+            return value & 7
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Raw ADC settings did not settle")
+
+
+def read_raw_settings(command) -> RawCaptureSettings | None:
+    """Read the settled raw profile, or return None for a legacy image."""
+    control = _read_raw_control(command)
+    if control is None:
+        return None
+    return RawCaptureSettings(bool(control & 1), control >> 1,
+                              read_register(command, RAW_FIRST_TICK), read_register(command, RAW_GROUPS))
+
+
+def _write_verified(command, address, value):
+    command(f"poke {address:08x} {value:x}")
+    observed = _read_raw_control(command) if address == RAW_CONTROL else read_register(command, address)
+    if observed != value:
+        raise RuntimeError(f"FPGA capture setting did not verify at {address:08x}")
+
+
+def configure_raw(command, *, enabled: bool, channel: int, start_tick: int,
+                  groups: int) -> RawCaptureSettings:
+    """Apply an idle raw window and return its readback for the capture header."""
+    require_stream_off(command)
+    if not (0 <= channel <= 3 and 0 <= start_tick <= 65535 and 1 <= groups <= 512):
+        raise ValueError("Raw ADC channel, first tick or group count is out of range")
+    control = _read_raw_control(command)
+    if control is None:
+        raise RuntimeError("The loaded image does not support RAW1")
+    if enabled:
+        peak_words = read_register(command, PEAK_HEIGHT_LIMIT) + read_register(command, PEAK_AREA_LIMIT)
+        if 4 * peak_words + 2 * groups > 1976:
+            raise ValueError("Raw ADC window and peak limits exceed the packet budget")
+
+    if control & 1:
+        control &= ~1
+        _write_verified(command, RAW_CONTROL, control)
+    _write_verified(command, RAW_FIRST_TICK, start_tick)
+    _write_verified(command, RAW_GROUPS, groups)
+    requested = channel << 1 | int(enabled)
+    if requested != control:
+        _write_verified(command, RAW_CONTROL, requested)
+    observed = read_raw_settings(command)
+    if observed != RawCaptureSettings(enabled, channel, start_tick, groups):
+        raise RuntimeError("Raw ADC profile readback did not verify")
+    return observed
 
 
 def write_settings(text):
@@ -52,7 +139,7 @@ def write_settings(text):
         temporary.unlink(missing_ok=True)
 
 
-def record_settings():
+def record_settings(raw_settings=None):
     settings = {
         "Peakfinding Length": trigger_delay,
         "Number of subevents": n_subevn,
@@ -62,21 +149,28 @@ def record_settings():
         "Peak area event count": peakarea_count,
         "FPGA Test Mode": fpga_test_mode,
     }
+    if raw_settings is not None:
+        settings.update(raw_settings.metadata())
     write_settings("".join(f"{key}: {value}\n" for key, value in settings.items()))
 
 
 def apply_settings(command):
     if n_subevn < 1:
         raise ValueError("At least one subevent is required")
+    raw_control = _read_raw_control(command)
+    if raw_control is None and raw_adc_enabled:
+        raise RuntimeError("The loaded image does not support RAW1")
+    if raw_control is not None and raw_control & 1:
+        _write_verified(command, RAW_CONTROL, raw_control & ~1)
     fpga_settings = {
         0xcf00003c: int(trigger_setting, 16),
         0xcf000044: trigger_delay,
         0xcf00004c: n_subevn - 1,
-        0xcf000048: waveform_length + 1,
+        **({RAW_GROUPS: waveform_length + 1} if raw_control is None else {}),
         0xcf000038: (fpga_test_mode << 24) | 1,
         0xcf000050: int.from_bytes(peakfinding_thr.to_bytes(2, "big", signed=True), "big"),
-        0xcf000054: peakhigh_count - 1,
-        0xcf000058: peakarea_count - 1,
+        PEAK_HEIGHT_LIMIT: peakhigh_count - 1,
+        PEAK_AREA_LIMIT: peakarea_count - 1,
     }
     thresholds = {
         0x249: lower_threshold & 0xff, 0x24a: (lower_threshold >> 8) & 0x1f,
@@ -93,9 +187,7 @@ def apply_settings(command):
     }
 
     for address, value in fpga_settings.items():
-        command(f"poke {address:08x} {value:x}")
-        if read_register(command, address) != value:
-            raise RuntimeError(f"FPGA capture setting did not verify at {address:08x}")
+        _write_verified(command, address, value)
 
     for chip, settings in adc_settings.items():
         for address, value in settings.items():
@@ -111,13 +203,16 @@ def apply_settings(command):
     if channel_setting != adc1_b_disable or read_spi(command, "adc1", 0x008) != 3:
         raise RuntimeError("ADC1_B setting or ADC1 broadcast selection did not verify")
 
+    if raw_control is not None:
+        return configure_raw(command, enabled=raw_adc_enabled, channel=raw_adc_channel,
+                             start_tick=raw_adc_first_tick, groups=waveform_length + 1)
+
 
 if __name__ == "__main__":
     try:
         with open_monitor() as monitor:
             require_stream_off(monitor)
             write_settings(SETTINGS_UNVERIFIED)
-            apply_settings(monitor)
-            record_settings()
+            record_settings(apply_settings(monitor))
     except (RuntimeError, OSError, ValueError) as exc:
         sys.exit(f"ADC settings failed: {exc}. Keep acquisition stopped and inspect the log.")

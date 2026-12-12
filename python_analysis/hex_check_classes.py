@@ -1,8 +1,11 @@
 #!/usr/bin python3
 import logging
 import struct
+from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum, auto
+from threading import get_ident
 from typing import Optional, Union
 
 from python_analysis.hex_check_config import config
@@ -10,7 +13,10 @@ from python_analysis.hex_check_helpers import (endian_conversion, signed, chunk,
                                                ParentHasEventNumber, ParentHasSubEventNumber,
                                                DoubleADCTupleWithCount, DoubleADCTuple, SingleADC,
                                                PeakHeaderTuple, PeakHeightTuple, convert_voltage)
-from python_analysis.event_utils import parse_timestamp_and_strip
+from python_analysis.event_utils import (RAW_WINDOW_HEADER_LEN, RAW_WINDOW_MARKER, RAW_WINDOW_TRAILER,
+                                         SUBEVENT_HEADER_LEN, iter_subevent_matches, parse_timestamp_and_strip,
+                                         raw_window_end)
+from python_analysis.event_utils import SUBEVENT_END as SUB_EVENT_END, SUBEVENT_START as SUB_EVENT_START
 
 if __name__ == "__main__":
     raise ImportError("This module is not meant to be run directly. Please use it as a library.")
@@ -29,12 +35,35 @@ SUBEVENT_LOGGER.setLevel(logging.INFO)
 CHANNELDATA_LOGGER.setLevel(logging.INFO)
 
 
+@contextmanager
+def record_decoder_warnings(log=None):
+    """Count decoder warnings on this thread and optionally copy them to a run log."""
+    counts = Counter()
+    owner = get_ident()
+    loggers = (DECODE_PEAK_AREA_LOGGER, PARSE_PEAK_AREA_LOGGER, EVENT_LOGGER, SUBEVENT_LOGGER, CHANNELDATA_LOGGER)
+    handler = logging.StreamHandler(log)
+    handler.setLevel(logging.WARNING)
+
+    def record_warning(record):
+        if record.thread != owner:
+            return False
+        counts[record.name] += 1
+        return log is not None
+
+    handler.addFilter(record_warning)
+    try:
+        for logger in loggers:
+            logger.addHandler(handler)
+        yield counts
+    finally:
+        for logger in loggers:
+            logger.removeHandler(handler)
+
+
 class AbortPeak(Exception):
     """Abort parsing of one malformed peak record without failing the parent event."""
 
 
-SUB_EVENT_START = b"\x00\xff\xff\xff\xf4\xf3\xf2\xf1"
-SUB_EVENT_END = b"\xed\xed\xed\xed\x00\xfc\xfc\xfc"
 RAW_SECTION_START = b"\xfd\xfd\xfd\xfd\xf4\xf3\xf2\xf1"
 RAW_SECTION_END = b"\xfe\xfe\xfe\xfe"
 RAW_CHANNEL_START = b"\xfa\xfa"
@@ -338,10 +367,14 @@ def _parse_raw_data_channel(channel: "ChannelData", block: bytes) -> list["RawDa
     HEADER_LENGTH = 7
     FOOTER_LENGTH = 1
     payload = block[PACKET_LENGTH * HEADER_LENGTH: -PACKET_LENGTH * FOOTER_LENGTH]
+    return _decode_raw_data_payload(channel, payload)
+
+
+def _decode_raw_data_payload(channel: "ChannelData", payload: bytes) -> list["RawData"]:
     assert len(payload) % 4 == 0, f"Payload length {len(payload)} is not a multiple of 4."
 
     out: list[RawData] = []
-    for hex_word in chunk(payload, size=PACKET_LENGTH):
+    for hex_word in chunk(payload, size=4):
         raw_data_result = _decode_raw_data_word(hex_in=hex_word, mode=config.integer_mode)
 
         if isinstance(raw_data_result, DoubleADCTupleWithCount):
@@ -404,10 +437,8 @@ def _parse_peak_area_channel(channel: "ChannelData", block: bytes) -> list["Peak
     payload = _extract_payload_between_markers(block, PEAK_AREA_START, PEAK_AREA_END)
     if not payload:
         return []
-    try:
-        assert len(payload) % 24 == 0, f"{channel}: Area payload length {len(payload)} is not a multiple of 24."
-    except AssertionError as e:
-        print(e)
+    if len(payload) % 24:
+        logger.warning("%s: area payload length %d is not a multiple of 24", channel, len(payload))
         return out
 
     chunks = list(chunk(payload, size=24))
@@ -464,12 +495,7 @@ class Event:
             logger.info(f"Event {self.event_number}-{self.internal_event_number} has no timestamp.")
 
         # get sub events
-        sub_events = _extract_delimited_blocks(
-            data_str,
-            block_start=SUB_EVENT_START,
-            block_end=SUB_EVENT_END,
-            max_blocks=10_000,
-        )
+        sub_events = [data_str[start:end] for start, end in iter_subevent_matches(data_str)]
         logger.debug(f"Event {self.event_number}-{self.internal_event_number} has {len(sub_events)} "
                      f"sub-events.")
         self.sub_events = [SubEvent(self, sub_event_hex_str) for sub_event_hex_str in sub_events]
@@ -500,6 +526,15 @@ class Event:
         return f"<Event #{self.event_number}-{self.internal_event_number}, {len(self.sub_events)} sub-events>"
 
 
+@dataclass(slots=True, frozen=True)
+class RawWindow:
+    """Replay data in oldest-first lane order, with four signed transport words per gate tick."""
+
+    adc_channel: int
+    first_tick: int
+    transport_samples: tuple[int, ...]
+
+
 class SubEvent(ParentHasEventNumber):
     def __init__(self, event: Event, data_str: bytes, verbosity=logging.INFO):
         # logging
@@ -513,25 +548,36 @@ class SubEvent(ParentHasEventNumber):
                      f"Event #{event.internal_event_number}-{self.sub_event_number}, "
                      f"hex length {len(data_str)}.")
 
-        # RAW DATA
-        # list of four hex strings, one for each of the channels
-        raw_data_channels = _extract_raw_data_channels(data_str)
-        if raw_data_channels == [""] * 4:
-            logger.debug(f"SubEvent {self.event_number}-{self.internal_event_number}-{self.sub_event_number} has no raw data channels.")
+        self.raw_window: Optional[RawWindow] = None
+        payload = None
+        raw_start = SUBEVENT_HEADER_LEN
+        if data_str.startswith(RAW_WINDOW_MARKER, raw_start):
+            raw_end = raw_window_end(data_str, raw_start)
+            descriptor, first_tick = struct.unpack_from("<II", data_str, raw_start + 4)
+            sample_end = raw_end - len(RAW_WINDOW_TRAILER)
+            if self.sub_event_number != 0 or descriptor & 0xfffc:
+                raise ValueError("Invalid RAW1 subevent or channel descriptor")
+            if (data_str[sample_end:raw_end] != RAW_WINDOW_TRAILER
+                    or not data_str.startswith(PEAK_SECTION_START, raw_end)):
+                raise ValueError("RAW1 length or trailer does not match the peak block boundary")
 
-        # PEAK DATA
-        # list of four hex strings, one for each of the channels
-        peak_channels = _extract_peak_channels(data_str)
-
-        # logger.debug('\n'.join(peak_channels))
+            payload = data_str[raw_start + RAW_WINDOW_HEADER_LEN:sample_end]
+            adc_channel = descriptor & 3
+            self.raw_window = RawWindow(adc_channel, first_tick, struct.unpack(f"<{len(payload) // 2}h", payload))
+            raw_data_channels = [b""] * 4
+            peak_channels = _extract_peak_channels(data_str[raw_end:])
+        else:
+            raw_data_channels = _extract_raw_data_channels(data_str)
+            peak_channels = _extract_peak_channels(data_str)
 
         for i in range(4):
             channel_num = 4 - i  # starts with channel 4 and counts down to channel 1
+            raw_payload = payload if self.raw_window and channel_num == self.raw_window.adc_channel + 1 else None
             channel = ChannelData(self,
                                   channel_num,
                                   raw_data_channels[i],
                                   peak_channels[i],
-                                  )
+                                  raw_payload=raw_payload)
             self.channels.append(channel)
         self.channels = self.channels[::-1]  # reverse order so channel 1 is first
 
@@ -555,7 +601,9 @@ class ChannelData(ParentHasSubEventNumber):
                  channel_num: int,
                  raw_data_hex_string: bytes,
                  peaks_hex_string: bytes,
-                 verbosity=logging.INFO
+                 verbosity=logging.INFO,
+                 *,
+                 raw_payload: Optional[bytes] = None,
                  ):
         logger = CHANNELDATA_LOGGER
 
@@ -564,7 +612,10 @@ class ChannelData(ParentHasSubEventNumber):
         self.event_num_string = f"{self.internal_event_number}-{self.sub_event_number}-{self.channel_number}"
 
         # RAW DATA
-        self.raw_data_list = _parse_raw_data_channel(self, raw_data_hex_string)
+        if raw_payload is None:
+            self.raw_data_list = _parse_raw_data_channel(self, raw_data_hex_string)
+        else:
+            self.raw_data_list = _decode_raw_data_payload(self, raw_payload)
         self.raw_data_length = len(self.raw_data_list)
 
         # PEAK HEIGHT

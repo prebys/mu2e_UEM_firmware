@@ -91,7 +91,7 @@ def configure(command, load_carrier_pll):
         if "Lane sync:" not in command(f"setup {chip}"):
             raise RuntimeError(f"Monitor did not initialize the {chip} JESD link")
 
-    adc_trigger_settings.apply_settings(command)
+    raw_settings = adc_trigger_settings.apply_settings(command)
     # The old shell enabled fast detect. Retain this write after the thresholds.
     for chip in ("adc0", "adc1"):
         command(f"wspi {chip} 245 1")
@@ -107,7 +107,7 @@ def configure(command, load_carrier_pll):
         if read_register(command, address) & 0x80000001 != 0x80000000:
             raise RuntimeError(f"JESD link at {address:08x} is not ready")
     require_stream_off(command, RECEIVER, UDP_PORT)
-    adc_trigger_settings.record_settings()
+    adc_trigger_settings.record_settings(raw_settings)
     print("FMC0 carrier reference, holdover and capture settings verified", flush=True)
 
 
