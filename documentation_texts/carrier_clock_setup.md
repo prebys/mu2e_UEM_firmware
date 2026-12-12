@@ -32,6 +32,10 @@ A checkout without the `amc502_pll` host utility builds it with `make` and `g++`
    the established setup from its matching checkout. The [v29.2 procedure](https://github.com/prebys/mu2e_UEM_firmware/blob/v29.2/documentation_texts/carrier_clock_setup.md)
    documents the older setup path.
 
-The carrier route and automatic holdover were bench-tested on v29.1.
-This combined setup sequence has been verified offline and still needs a
-post-programming checkout on the idle crate before beam use.
+On the idle crate, the first full v29.3 setup after programming took 6.58 s.
+Two warm repeats took 6.97 s and 7.11 s. All three passed the same readbacks.
+A short ADC 3 sine capture with an external trigger decoded six complete
+acquisitions and 30 subevents with zero warnings. The test used temporary
+capture settings and restored the candidate defaults afterward. Confirm the
+trigger source, mask and gate for your run. The checked-in defaults select
+ADC fast detect (`fe`) and a 300,000,000-tick gate.
