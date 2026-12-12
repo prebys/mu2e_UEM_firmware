@@ -37,7 +37,7 @@ def closed_capture(path):
         if record.get("phase") != "closed" and (matches or not record.get("output_path")):
             raise CaptureError("Stop the managed run before verifying or exporting its capture")
         if matches and record.get("mode") == "live":
-            fields = ("capture", "ac_dipole", "notes", "trigger_mask", "bitfile_label", "bitfile_sha256",
+            fields = ("capture", "ac_dipole", "notes", "trigger_mask", "bitfile_label", "bitfile_sha256", "raw_adc",
                       "created_utc", "stream_enable_requested_utc", "started_utc",
                       "stream_off_verified_utc", "stopped_utc", "close_warning")
             provenance = {field: record[field] for field in fields if record.get(field) is not None}

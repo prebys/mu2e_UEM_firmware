@@ -54,6 +54,12 @@ begin
   bus_clk <= not bus_clk after 5 ns;
   process
   begin
+    wait for 100 us;
+    assert false report "RAW1 formatter did not finish all gates" severity failure;
+  end process;
+
+  process
+  begin
     wait for phase_ps * 1 ps;
     loop
       readout_clk <= '1'; wait for 4 ns;
