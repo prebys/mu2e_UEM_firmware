@@ -99,7 +99,8 @@ architecture Behavioral of peakfinding is
     --outvalid_height : out std_logic;
     --outempty_height : out std_logic;     
     owr_peak_height : out std_logic;   
-    dout_height : out std_logic_vector(63 downto 0)    
+    dout_height : out std_logic_vector(63 downto 0);
+    clear_fifo : in std_logic := '0'
     
     );
  end component;
@@ -212,7 +213,7 @@ architecture Behavioral of peakfinding is
   signal sumevn_number : std_logic_vector(31 downto 0);
   signal sumpeak_value : std_logic_vector(31 downto 0);
   signal inwrdata : std_logic;
-  signal fifo_rst, producer_reset, fifo_reset : std_logic;
+  signal producer_reset, fifo_reset : std_logic;
   --constant peak_count : integer := to_integer(unsigned(inpeakhigh_count));  --81;  --81; 
   --constant sum_count : integer := to_integer(unsigned(inpeakhigh_count));  --123;  --123; 
     
@@ -282,7 +283,6 @@ begin
  -- Normal gates keep the existing producer reset and FIFO clear on
  -- acquisition start. A zero gate has no sample strobe to clear the FIFO.
  producer_reset <= rst or clear_data;
- fifo_reset <= fifo_rst or clear_data;
 
  sum_imp : sumarea_module
    port map (
@@ -308,7 +308,8 @@ begin
     outevent_number => sumevn_number,
     sumpeak_out=>sumpeak_value,
 
-    orst => fifo_rst,
+    clear_fifo => clear_data,
+    orst => fifo_reset,
     owr_peak_sum => wr_peak_sum,
     dout_sum => fifo_sumarea_data, 
 

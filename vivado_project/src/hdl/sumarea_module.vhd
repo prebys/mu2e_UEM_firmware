@@ -49,7 +49,8 @@ entity sumarea_module is
     dout_sum : out std_logic_vector(31 downto 0);
 
     owr_peak_height: out std_logic;
-    dout_height : out std_logic_vector(63 downto 0)
+    dout_height : out std_logic_vector(63 downto 0);
+    clear_fifo : in std_logic := '0'
 
 
   );
@@ -74,7 +75,7 @@ signal wire_tick : peak_tick_t := to_unsigned(1, peak_tick_t'length);
 signal maximum_tick, begin_tick, end_tick, pending_tick : peak_tick_t;
 signal height_pending, area_has_height : std_logic := '0';
 
-signal fifo_rst : std_logic;
+signal fifo_rst : std_logic := '0';
 signal last_inwr : std_logic;
 
 constant WINDOW_TOP_INDEX : integer := 19; -- 20 samples in the window
@@ -314,11 +315,14 @@ end process;
       owr_peak_height <= '0';
       owr_peak_sum <= '0';
       height_pending <= '0';
+      -- Only this ADC register drives the asynchronous FIFO reset inputs.
+      -- A zero gate has no first write. Carry its full clear pulse through
+      -- this register, without delaying the ordinary first-write reset.
+      fifo_rst <= clear_fifo;
       if rst = '1' then
         sumstate <= Idle;
         wire_tick <= to_unsigned(1, wire_tick'length);
         area_has_height <= '0';
-        fifo_rst <= '0';
         thr <= ithr(15 downto 0);
       else
         wire_tick <= wire_tick + 1;
@@ -341,7 +345,6 @@ end process;
             end if;
 
           when WaitCount =>
-            fifo_rst <= '0';
             if wire_tick(2 downto 0) = 5 then
               wire_tick <= wire_tick;
               sumstate <= SendSum1;
