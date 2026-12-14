@@ -497,7 +497,7 @@ end component;
   signal raw_first_tick : std_logic_vector(15 downto 0) := (others => '0');
   signal raw_config : std_logic_vector(46 downto 0);
   signal raw_status : std_logic_vector(3 downto 0);
-  signal raw_config_write, raw_budget_ok, raw_enabled, raw_ready, raw_packet_wait : std_logic;
+  signal raw_config_write, raw_budget_ok, raw_enabled, raw_ready : std_logic;
   signal raw_height_quota, raw_area_quota : std_logic_vector(8 downto 0);
   signal read_height_quota, read_area_quota : std_logic_vector(31 downto 0);
   signal evn_submax : std_logic_vector(31 downto 0);
@@ -858,7 +858,6 @@ begin
   end generate;
 
   raw_ready <= not evn_busy1;
-  raw_packet_wait <= '1' when raw_enabled = '1' and gbe_stream_free(15 downto 11) = "00000" else '0';
   read_height_quota <= std_logic_vector(resize(unsigned(raw_height_quota), 32)) when raw_enabled = '1' else peakhigh_count;
   read_area_quota <= std_logic_vector(resize(unsigned(raw_area_quota), 32)) when raw_enabled = '1' else peakarea_count;
 
@@ -992,7 +991,7 @@ begin
     inevntrig => evn_number,
     inevn_submax => evn_submax,
     
-    inbusy => '0', --gbe_stream_busy,
+    inbusy => '0',  -- Never pause a raw or peak transfer in progress.
 
     outreq1 => evn_req1,
     datain1 => adc_buffer_stream_data,
@@ -1022,7 +1021,7 @@ begin
     diagnostic_counts => readout_diag,
     event_finished => event_finished,
     raw_enabled => raw_enabled,
-    packet_wait => raw_packet_wait
+    packet_wait => gbe_stream_busy
   );
 
   oack <= evn_ack; --oack of fmc228_interface 
@@ -1246,13 +1245,13 @@ begin
             -- Read-only hardware identity. The build recipe allocates a fresh
             -- nonzero ID for each routed image. Zero denotes a development build.
             when x"00a8" => latched_data <= x"55454d31"; -- UEM1 register layout
-            when x"00ac" => latched_data <= x"001d0006"; -- major:minor
+            when x"00ac" => latched_data <= x"001d0007"; -- major:minor
             when x"00b0" => latched_data <= std_logic_vector(to_unsigned(uem_build_id, 32));
             when x"00b4" => latched_data <= x"00000001"; -- data format
             when x"00b8" =>
-              -- Bits 0..2: acknowledged readout, RAW1, trigger accounting.
+              -- Bits 0..3: acknowledged readout, RAW1, trigger accounting, packet guard.
               if experimental_gate_ack then
-                latched_data <= x"00000007";
+                latched_data <= x"0000000f";
               else
                 latched_data <= (others => '0');
               end if;

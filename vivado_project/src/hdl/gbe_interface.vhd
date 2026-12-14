@@ -894,8 +894,9 @@ begin
       lost => streampkt_lost_packets(i)
     );
     gbe_stream_free(i) <= streampkt_buffer_free(i);
-    --gbe_stream_busy(i) <= streampkt_strobe(i); --streampkt_data_available(i); --streampkt_busy(i);
-    gbe_stream_busy(i) <= gmii_rx_dv; -- or gbe_stream_buffer_busy(i);
+    -- The formatter tests this only at a packet boundary. RX traffic
+    -- has no bearing on whether the TX payload and descriptor fit.
+    gbe_stream_busy(i) <= gbe_stream_buffer_busy(i);
     
     streampkt_imp : streampkt
     generic map ( id => 8+i )

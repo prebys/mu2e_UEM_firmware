@@ -55,6 +55,15 @@ int main(void) { return cmd_ver(1, NULL); }
         actual = subprocess.check_output([executable]).decode("ascii")
         self.assertEqual(self.verify(actual), Firmware.from_monitor(RESPONSE))
 
+    def test_udp_guard(self):
+        current = RESPONSE.replace("001d0006", "001d0007").replace("00000007", "0000000f")
+        firmware = Firmware.from_monitor(current)
+        self.assertEqual((firmware.version, firmware.capabilities, firmware.data_format), ("v29.7", "0000000f", 1))
+        with self.assertRaises(ValueError):
+            Firmware.from_monitor(current.replace("0000000f", "00000007"))
+        with self.assertRaises(ValueError):
+            self.verify(current)
+
     def test_header(self):
         self.assertEqual(self.verify().header(), "UEM Firmware: v29.6\nUEM Build ID: 20601b7c\n"
                          "UEM Data Format: 1\nUEM Capabilities: 00000007\n")
