@@ -15,9 +15,11 @@ import re
 # (monitor, wire format, mandatory and allowed capability bits).
 # Bit 0 acknowledged handoff, bit 1 RAW1, bit 2 common trigger accounting.
 # Bit 3 atomic UDP packets with descriptor and payload admission guards.
+# Bit 4 short gates, checked 300M-tick limit and full 32-bit peak timestamps.
 SUPPORTED = {
     "v29.6": ("1.03", 1, 0x07),
     "v29.7": ("1.03", 1, 0x0f),
+    "v29.8": ("1.04", 2, 0x1f),
 }
 LEGACY = {
     "v29.4": "495104bc2084940561b9619c0d315014ce5f44f4fc2ae98f953cbd63d1d01818",

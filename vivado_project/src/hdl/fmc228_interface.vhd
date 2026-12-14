@@ -489,7 +489,10 @@ end component;
   signal trigger_output : std_logic;
   signal trigger_mask : std_logic_vector(7 downto 0) := (others => '0');
   signal ext_trigger_select_reg : std_logic := '0';
-  signal trigger_delay : std_logic_vector(31 downto 0);
+  constant max_gate_ticks : unsigned(31 downto 0) := to_unsigned(300000000, 32);
+  constant address_gate_status : std_logic_vector(15 downto 0) := x"00bc";
+  signal trigger_delay : std_logic_vector(31 downto 0) := (others => '0');
+  signal gate_config_error : std_logic := '0';
   signal trigger_algorithm : std_logic_vector(7 downto 0);
   signal trigger_inhibit : std_logic;
 
@@ -1165,7 +1168,17 @@ begin
             when address_fmc228_trigger_pres =>
               trigger_prescale <= iobus.io_write_data(15 downto 0);
             when address_fmc228_trigger_delay =>
-              trigger_delay <= iobus.io_write_data;
+              if unsigned(iobus.io_write_data) > max_gate_ticks then
+                gate_config_error <= '1';
+              else
+                trigger_delay <= iobus.io_write_data;
+              end if;
+            when address_gate_status =>
+              -- Write one to clear. A later successful gate write must not
+              -- conceal an earlier rejected request from another observer.
+              if iobus.io_write_data(0) = '1' then
+                gate_config_error <= '0';
+              end if;
             when address_fmc228_raw_adc =>
               if raw_status(0) = '0' and raw_status(3) = '0' then
                 raw_adc_length <= iobus.io_write_data;
@@ -1245,13 +1258,14 @@ begin
             -- Read-only hardware identity. The build recipe allocates a fresh
             -- nonzero ID for each routed image. Zero denotes a development build.
             when x"00a8" => latched_data <= x"55454d31"; -- UEM1 register layout
-            when x"00ac" => latched_data <= x"001d0007"; -- major:minor
+            when x"00ac" => latched_data <= x"001d0008"; -- major:minor
             when x"00b0" => latched_data <= std_logic_vector(to_unsigned(uem_build_id, 32));
-            when x"00b4" => latched_data <= x"00000001"; -- data format
+            when x"00b4" => latched_data <= x"00000002"; -- 32-bit peak timestamps
             when x"00b8" =>
               -- Bits 0..3: acknowledged readout, RAW1, trigger accounting, packet guard.
+              -- Bit 4: short gates, 32-bit timestamps and checked gate writes.
               if experimental_gate_ack then
-                latched_data <= x"0000000f";
+                latched_data <= x"0000001f";
               else
                 latched_data <= (others => '0');
               end if;
@@ -1259,6 +1273,8 @@ begin
               latched_data <= x"0000" & trigger_prescale;
             when address_fmc228_trigger_delay =>
               latched_data <= trigger_delay;
+            when address_gate_status =>
+              latched_data <= (0 => gate_config_error, others => '0');
             when address_fmc228_raw_adc =>
               latched_data <= raw_adc_length;
             when address_raw_control =>

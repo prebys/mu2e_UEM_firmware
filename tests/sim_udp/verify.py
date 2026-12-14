@@ -44,6 +44,10 @@ def checksum(data):
 
 def check(gates, n, heights, areas, groups, stall, output):
     packets = list(expected(gates, n, heights, areas, groups))
+    check_frames(packets, stall, output)
+
+
+def check_frames(packets, stall, output):
     built = Path("builder.hex").read_text().splitlines()
     for i, (row, want) in enumerate(zip(built, packets, strict=True)):
         payload = b"".join(bytes.fromhex(row[j:j+8])[::-1] for j in range(0, len(row), 8))

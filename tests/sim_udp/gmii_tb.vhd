@@ -7,6 +7,7 @@ entity gmii_tb is
   generic (
     subevents : positive;
     heights, areas, raw_groups : natural;
+    use_waveform : boolean := false;
     stall_at, expected_losses : natural := 0
   );
 end entity;
@@ -25,7 +26,7 @@ architecture test of gmii_tb is
   signal requests, writes, completions : std_logic_vector(0 to 3);
   signal channel_words : words_t;
   signal peak_req, peak_wr, peak_done, event_strobe, event_wren, event_finished : std_logic;
-  signal peak_word, event_word, raw_word : word_t;
+  signal peak_word, event_word, raw_word, threshold : word_t;
   signal ack, raw_on, raw_enabled, raw_busy, raw_request, raw_done, raw_valid : std_logic;
   signal hq, aq : std_logic_vector(8 downto 0);
   signal packet_available, packet_read, packet_req, packet_busy, tx_allowed, buffer_busy : std_logic;
@@ -79,11 +80,12 @@ begin
       enabled => raw_enabled, height_quota => hq, area_quota => aq, valid => raw_valid, done => raw_done, data => raw_word
     );
 
+  threshold <= x"fffffe0c" when use_waveform else (others => '0');
   channels : for channel in 0 to 3 generate
     peak : entity work.peakfinding
       port map (
         rst => fifo_rst, clk_a => adc_clk, intrig => '0', inwr => adc_wren(channel),
-        inreq1 => requests(channel), ibusy => '0', datain1 => samples(channel), inthr => (others => '0'),
+        inreq1 => requests(channel), ibusy => '0', datain1 => samples(channel), inthr => threshold,
         inpeakhigh_count => std_logic_vector(resize(unsigned(hq), 32)),
         inpeakarea_count => std_logic_vector(resize(unsigned(aq), 32)), clk_b => clk,
         outdone => completions(channel), outwr => writes(channel), peakvalue => open,
@@ -193,20 +195,32 @@ begin
       samples(channel) <= value;
       adc_wren(channel) <= '1';
     end procedure;
-  begin
-    wait for 64 ns;
-    wait until falling_edge(clk);
-    rst <= '0';
-    cfg <= '1';
-    wait until falling_edge(clk);
-    cfg <= '0';
-    wait for 100 ns;
-    while not endfile(input) loop
-      gate_number := gate_number + 1;
-      wait until falling_edge(adc_clk);
-      gate <= '1';
-      wait until falling_edge(adc_clk);
-      gate <= '0';
+
+    -- The timing test supplies four chronological ADC quartets per line
+    -- and binds the real sumarea_module in place of the record injector.
+    procedure feed_samples is
+      variable quartet : std_logic_vector(63 downto 0);
+    begin
+      fifo_rst <= '0';
+      while not endfile(input) loop
+        readline(input, row);
+        for channel in 0 to 3 loop
+          hread(row, quartet);
+          -- Match the 32-bit half swap feeding peakfinding on the FMC.
+          samples(channel) <= quartet(31 downto 0) & quartet(63 downto 32);
+          if channel = 3 then raw_sample <= quartet; end if;
+        end loop;
+        adc_wren <= (others => '1');
+        sample_valid <= '1';
+        wait until falling_edge(adc_clk);
+      end loop;
+      adc_wren <= (others => '0');
+      sample_valid <= '0';
+      wait for 100 ns;
+    end procedure;
+
+    procedure feed_records is
+    begin
       for i in 0 to raw_groups - 1 loop
         sample_valid <= '1';
         raw_lo := std_logic_vector(to_unsigned(gate_number * 65536 + i, 32));
@@ -233,6 +247,26 @@ begin
         wait until falling_edge(adc_clk);
         adc_wren(channel) <= '0';
       end loop;
+    end procedure;
+  begin
+    wait for 64 ns;
+    wait until falling_edge(clk);
+    rst <= '0';
+    cfg <= '1';
+    wait until falling_edge(clk);
+    cfg <= '0';
+    wait for 100 ns;
+    while not endfile(input) loop
+      gate_number := gate_number + 1;
+      wait until falling_edge(adc_clk);
+      gate <= '1';
+      wait until falling_edge(adc_clk);
+      gate <= '0';
+      if use_waveform then
+        feed_samples;
+      else
+        feed_records;
+      end if;
       wait until falling_edge(clk);
       trigger <= '1';
       wait until ack = '1';

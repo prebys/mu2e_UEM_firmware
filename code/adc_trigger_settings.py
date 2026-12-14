@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass
@@ -47,6 +48,8 @@ peakarea_count = n_peaks * 6
 
 SETTINGS_FILE = Path(__file__).resolve().parent.parent / "socketudp/current_adc_settings.txt"
 SETTINGS_UNVERIFIED = "FMC228 capture settings need setup and readback before taking data.\n"
+GATE_REGISTER = 0xcf000044
+MAX_GATE_TICKS = 300_000_000
 RAW_CONTROL = 0xcf00009c
 RAW_FIRST_TICK = 0xcf0000a0
 RAW_GROUPS = 0xcf000048
@@ -92,6 +95,27 @@ def read_raw_settings(command) -> RawCaptureSettings | None:
         return None
     return RawCaptureSettings(bool(control & 1), control >> 1,
                               read_register(command, RAW_FIRST_TICK), read_register(command, RAW_GROUPS))
+
+
+def check_gate(command, ticks):
+    """Protect legacy monitors without probing registers they do not have."""
+    if type(ticks) is not int or not 0 <= ticks <= MAX_GATE_TICKS:
+        raise ValueError(f"Gate must be an integer from 0 to {MAX_GATE_TICKS} ticks")
+    if 0 < ticks < 1023:
+        # Legacy Counting1 can underflow on a nonzero short gate. Only use
+        # that range with a short-gate-capable image and an assigned build.
+        identity = re.findall(r"^UEM identity 55454d31 firmware ([0-9a-f]{8}) build ([0-9a-f]{8}) "
+                              r"format 00000002 capabilities ([0-9a-f]{8})$", command("ver").replace("\r", ""), re.M)
+        if len(identity) != 1:
+            raise ValueError("Short nonzero gate needs verified short-gate firmware")
+        version, build, caps = (int(v, 16) for v in identity[0])
+        if not (0x001d0008 <= version < 0x001e0000 and 0 < build <= 0x7fffffff and caps & 0x10):
+            raise ValueError("Short nonzero gate unsupported by this firmware")
+
+
+def write_gate(command, ticks):
+    check_gate(command, ticks)
+    _write_verified(command, GATE_REGISTER, ticks)
 
 
 def _write_verified(command, address, value):
@@ -155,6 +179,7 @@ def record_settings(raw_settings=None):
 
 
 def apply_settings(command):
+    check_gate(command, trigger_delay)
     if n_subevn < 1:
         raise ValueError("At least one subevent is required")
     raw_control = _read_raw_control(command)
@@ -164,7 +189,7 @@ def apply_settings(command):
         _write_verified(command, RAW_CONTROL, raw_control & ~1)
     fpga_settings = {
         0xcf00003c: int(trigger_setting, 16),
-        0xcf000044: trigger_delay,
+        GATE_REGISTER: trigger_delay,
         0xcf00004c: n_subevn - 1,
         **({RAW_GROUPS: waveform_length + 1} if raw_control is None else {}),
         0xcf000038: (fpga_test_mode << 24) | 1,

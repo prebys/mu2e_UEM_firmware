@@ -255,18 +255,59 @@ int cmd_peek(int argc,const char **argv) {
   return 0;
 }
 
+/* Do not let the monitor's wrapping hexadecimal conversion turn a gate
+ * request wider than 32 bits into a different, apparently valid setting. */
+static int parse_gate(const char *word, unsigned int *result) {
+  const char *p = word;
+  unsigned int digits = 0;
+  if (!*p) return 0;
+  while (*p == '0') ++p;
+  while (*p) {
+    if (!_ishexdigit(*p++) || ++digits > 8) return 0;
+  }
+  *result = _atoh(word);
+  return 1;
+}
+
 int cmd_poke(int argc,const char **argv) {
-  unsigned int addr, data;
-  if ( argc != 3 ) return 1;
+  unsigned int addr, before, data, after;
+  if (argc != 3) return 1;
   addr = _atoh(argv[1]);
+  if (addr == 0xcf000044) {
+    if (!parse_gate(argv[2], &data)) {
+      _puts("Invalid hexadecimal gate value. Setting unchanged.\n\r");
+      return 1;
+    }
+    if (data > 300000000) {
+      /* Only send an excessive write to hardware advertising the
+       * interlock. This sets the sticky bit even for console users. */
+      if (UEM_IDENTITY[0] == 0x55454d31 && (UEM_IDENTITY[4] & 0x10)) {
+        *((volatile unsigned int *)addr) = data;
+      }
+      _puts("Gate exceeds 300000000 ticks. Readback ");
+      _print_hex_long(*((volatile unsigned int *)addr));
+      _puts("\n\r");
+      return 1;
+    }
+  } else {
+    data = _atoh(argv[2]);
+  }
+  before = *((volatile unsigned int *)addr);
+  *((volatile unsigned int *)addr) = data;
+  if (addr == 0xcf000044) {
+    after = *((volatile unsigned int *)addr);
+    if (after != data) {
+      _puts("Gate write rejected. Readback ");
+      _print_hex_long(after);
+      _puts("\n\r");
+      return 1;
+    }
+  }
   _print_hex_long(addr);
   _puts(" = ");
-  data = *((volatile unsigned int *)addr);
-  _print_hex_long(data);
+  _print_hex_long(before);
   _puts(" <-- ");
-  data = _atoh(argv[2]);
   _print_hex_long(data);
-  *((volatile unsigned int *)addr) = data;
   _puts("\n\r");
   return 0;
 }
@@ -1325,7 +1366,7 @@ int cmd_xping(int argc,const char **argv) {
 }
 
 void print_version() {
-  __puts("\n\rPurdue debug monitor 1.03 - AMC502+XAUI+FMC228(1) version.\n\r");
+  __puts("\n\rPurdue debug monitor 1.04 - AMC502+XAUI+FMC228(1) version.\n\r");
   __puts("Built from monitor_amc502_fmc228.c\n\r");
   __puts("Built " __DATE__ " " __TIME__"\n\r\n\r");
 }

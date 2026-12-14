@@ -69,8 +69,8 @@ signal datasum0, datasum1, datasum2, datasum3 : signed(31 downto 0);
 signal running_sum, full_area, partial_area, pending_partial : signed(31 downto 0);
 signal area_minimum, pending_minimum : signed(15 downto 0);
 
-subtype peak_tick_t is unsigned(27 downto 0);
-signal wire_tick : peak_tick_t := to_unsigned(1, 28);
+subtype peak_tick_t is unsigned(31 downto 0);
+signal wire_tick : peak_tick_t := to_unsigned(1, peak_tick_t'length);
 signal maximum_tick, begin_tick, end_tick, pending_tick : peak_tick_t;
 signal height_pending, area_has_height : std_logic := '0';
 
@@ -372,8 +372,12 @@ end process;
 
             if peak_found then
               selected_sample := samples_full(4 + min_index_pipeline(1));
+              -- Format 2 keeps the first word and signed sample in place.
+              -- Bits 19:16 of word two carry the upper four tick bits.
               dout_height <= "01" & std_logic_vector(to_unsigned(min_index_pipeline(1), 2)) &
-                             std_logic_vector(wire_tick) & x"0000" & std_logic_vector(selected_sample);
+                             std_logic_vector(wire_tick(27 downto 0)) &
+                             x"000" & std_logic_vector(wire_tick(31 downto 28)) &
+                             std_logic_vector(selected_sample);
               owr_peak_height <= '1';
               height_pending <= '1';
               pending_minimum <= selected_sample;
@@ -405,17 +409,17 @@ end process;
 
           when SendStrobe3 =>
             owr_peak_sum <= '1';
-            dout_sum <= x"0" & std_logic_vector(maximum_tick);
+            dout_sum <= std_logic_vector(maximum_tick);
             sumstate <= SendStrobe4;
 
           when SendStrobe4 =>
             owr_peak_sum <= '1';
-            dout_sum <= x"0" & std_logic_vector(begin_tick);
+            dout_sum <= std_logic_vector(begin_tick);
             sumstate <= SendStrobe5;
 
           when SendStrobe5 =>
             owr_peak_sum <= '1';
-            dout_sum <= x"0" & std_logic_vector(end_tick);
+            dout_sum <= std_logic_vector(end_tick);
             sumstate <= SendStrobe6;
 
           when SendStrobe6 =>

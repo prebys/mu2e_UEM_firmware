@@ -12,9 +12,9 @@ entity fmc_trigger_tb is
   generic (
     use_ack : boolean := true;
     build_id : natural := 1234;
-    minor : natural := 7;
-    data_format : natural := 1;
-    features : natural := 15
+    minor : natural := 8;
+    data_format : natural := 2;
+    features : natural := 31
   );
 end entity;
 
@@ -130,6 +130,29 @@ begin
       wait;
     end if;
     read_only(x"cf0000b8", bits(features));
+    peek(x"cf0000bc", bits(0));
+    for i in 0 to 1025 loop
+      poke(x"cf000044", bits(i));
+      peek(x"cf000044", bits(i));
+    end loop;
+    poke(x"cf000044", bits(299999999));
+    peek(x"cf000044", bits(299999999));
+    poke(x"cf000044", bits(300000000));
+    peek(x"cf000044", bits(300000000));
+    peek(x"cf0000bc", bits(0));
+    poke(x"cf000044", bits(300000001));
+    peek(x"cf000044", bits(300000000));
+    peek(x"cf0000bc", bits(1));
+    poke(x"cf000044", bits(1022));
+    poke(x"cf0000bc", bits(0));
+    peek(x"cf0000bc", bits(1));
+    poke(x"cf0000bc", bits(1));
+    peek(x"cf0000bc", bits(0));
+    poke(x"cf000044", x"ffffffff");
+    peek(x"cf000044", bits(1022));
+    peek(x"cf0000bc", bits(1));
+    poke(x"cf0000bc", bits(1));
+    peek(x"cf0000bc", bits(0));
     peek(x"cf00009c", x"52410000");
     peek(x"cf00007c", bits(4));
     peek(x"cf000078", bits(0));

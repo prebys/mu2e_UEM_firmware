@@ -7,12 +7,14 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from python_analysis.firmware_identity import Firmware, LEGACY, sha256, verify_deployment
+from python_analysis.firmware_identity import Firmware, LEGACY, SUPPORTED, sha256, verify_deployment
 
 
 ROOT = Path(__file__).resolve().parents[1]
 BANNER = "Purdue debug monitor 1.03 - AMC502+XAUI+FMC228(1) version."
-WORDS = [0x55454D31, 0x001D0006, 0x20601B7C, 1, 7]
+CURRENT = max(SUPPORTED, key=lambda version: int(version.split(".")[1]))
+MONITOR, FORMAT, FEATURES = SUPPORTED[CURRENT]
+WORDS = [0x55454D31, 0x001D0000 + int(CURRENT.split(".")[1]), 0x20601B7C, FORMAT, FEATURES]
 RESPONSE = (BANNER + "\nUEM identity 55454d31 firmware 001d0006 build 20601b7c "
             "format 00000001 capabilities 00000007\n$ ")
 
@@ -53,7 +55,8 @@ int main(void) { return cmd_ver(1, NULL); }
         subprocess.run(["cc", "-x", "c", "-Wall", "-Werror", "-o", executable, "-"],
                        input=fixture, text=True, check=True)
         actual = subprocess.check_output([executable]).decode("ascii")
-        self.assertEqual(self.verify(actual), Firmware.from_monitor(RESPONSE))
+        self.assertEqual(Firmware.from_monitor(actual),
+                         Firmware(CURRENT, "20601b7c", FORMAT, f"{FEATURES:08x}", MONITOR))
 
     def test_udp_guard(self):
         current = RESPONSE.replace("001d0006", "001d0007").replace("00000007", "0000000f")
