@@ -4,7 +4,7 @@ use ieee.numeric_std.all;
 use std.env.all;
 
 entity raw_readout_tb is
-  generic (phase_ps : positive := 500);
+  generic (phase_ps : positive := 500; timed : boolean := false);
 end entity;
 
 architecture test of raw_readout_tb is
@@ -16,8 +16,11 @@ architecture test of raw_readout_tb is
   signal adc_clk, bus_clk, readout_clk : std_logic := '0';
   signal reset : std_logic := '1';
   signal gate_accept, gate_done, sample_valid : std_logic := '0';
+  signal manual_accept, manual_done, manual_valid, pin : std_logic := '0';
+  signal delay, completed : word_t := (others => '0');
+  signal recognized, admitted, rejected : unsigned(31 downto 0);
   signal gate_busy, gate_reset, readout_reset, readout_request, event_finished : std_logic;
-  signal adc_tick : natural := 0;
+  signal adc_tick, manual_tick : natural := 0;
   signal config_write : std_logic := '0';
   signal config_in : std_logic_vector(46 downto 0) := (others => '0');
   signal config_status : std_logic_vector(3 downto 0);
@@ -32,8 +35,8 @@ architecture test of raw_readout_tb is
   signal output_write, output_strobe : std_logic;
   signal output_word : word_t;
   signal writes, packets : natural := 0;
-  signal sent : word_array_t(0 to 1500);
-  signal packet_ends : count_array_t(0 to 15);
+  signal sent : word_array_t(0 to 12000);
+  signal packet_ends : count_array_t(0 to 95);
 
   function adc_samples(channel, tick : natural) return std_logic_vector is
     variable samples : std_logic_vector(63 downto 0);
@@ -54,7 +57,7 @@ begin
   bus_clk <= not bus_clk after 5 ns;
   process
   begin
-    wait for 100 us;
+    wait for 250 us;
     assert false report "RAW1 formatter did not finish all gates" severity failure;
   end process;
 
@@ -70,6 +73,35 @@ begin
   gate : entity work.uem_gate_handoff
     port map (adc_clk, readout_clk, reset, gate_done, event_finished,
               gate_busy, gate_reset, readout_reset, readout_request);
+
+  manual_gate : if not timed generate
+    gate_accept <= manual_accept;
+    gate_done <= manual_done;
+    sample_valid <= manual_valid;
+    adc_tick <= manual_tick;
+  end generate;
+
+  timed_gate : if timed generate
+    acquisition : entity work.adc_trigger
+      port map (
+        clk => adc_clk, ext_trig => pin, adc_fd => "0000", mask => x"7f", pres => x"0000",
+        delay => delay, ibusy => gate_busy, gate_reset => gate_reset, gate_accept => gate_accept,
+        trig => gate_done, wrdata => sample_valid, wrdata_raw => open, outrst => open,
+        outevn_number => completed, algorithm => open, trigger_counter_out => open,
+        recognized_count => recognized, admitted_count => admitted, rejected_count => rejected
+      );
+
+    process (adc_clk)
+    begin
+      if rising_edge(adc_clk) then
+        if gate_accept = '1' then
+          adc_tick <= 0;
+        elsif sample_valid = '1' then
+          adc_tick <= adc_tick + 1;
+        end if;
+      end if;
+    end process;
+  end generate;
 
   waveform : entity work.uem_raw_readout
     port map (
@@ -144,26 +176,26 @@ begin
     begin
       assert gate_busy = '0' report "previous bank still busy" severity failure;
       wait until falling_edge(adc_clk);
-      gate_accept <= '1';
+      manual_accept <= '1';
       wait until falling_edge(adc_clk);
-      gate_accept <= '0';
+      manual_accept <= '0';
     end procedure;
 
     procedure send_samples(first_tick, count : natural) is
     begin
       for tick in first_tick to first_tick + count - 1 loop
-        adc_tick <= tick;
-        sample_valid <= '1';
+        manual_tick <= tick;
+        manual_valid <= '1';
         wait until falling_edge(adc_clk);
       end loop;
-      sample_valid <= '0';
+      manual_valid <= '0';
     end procedure;
 
     procedure finish_gate is
     begin
-      gate_done <= '1';
+      manual_done <= '1';
       wait until falling_edge(adc_clk);
-      gate_done <= '0';
+      manual_done <= '0';
       assert gate_busy = '1' report "completed gate did not reserve its buffer" severity failure;
     end procedure;
 
@@ -233,11 +265,50 @@ begin
       inbusy <= '0';
     end procedure;
 
+    variable total : natural := 0;
+    procedure check_timed_gate(d, first_tick, limit : natural) is
+      variable expected_groups : natural := 0;
+    begin
+      -- RAW1 uses wrdata, not the legacy wrdata_raw indication. The existing
+      -- two-stage timer holds wrdata across the transition and completion
+      -- clocks. That yields d+2 valid quartets for d>0 and none for d=0.
+      if d > 0 and first_tick < d + 2 then
+        expected_groups := minimum(limit, d + 2 - first_tick);
+      end if;
+      configure('1', 3, first_tick, limit, 19, 59);
+      assert gate_busy = '0' severity failure;
+      delay <= u32(d);
+      wait until falling_edge(adc_clk);
+      pin <= '1';
+      wait until falling_edge(adc_clk);
+      pin <= '0';
+      wait until gate_busy = '1' for 6 us;
+      total := total + 1;
+      assert gate_busy = '1' and recognized = total and admitted = total and
+             rejected = 0 and completed = u32(total)
+        report "gate did not complete for delay " & natural'image(d) severity failure;
+      check_event(true, 3, first_tick, expected_groups, 19, 59);
+    end procedure;
+
     variable stalled_sample : std_logic_vector(63 downto 0);
   begin
     wait for 100 ns;
     reset <= '0';
     wait for 100 ns;
+
+    if timed then
+      for d in 0 to 9 loop
+        check_timed_gate(d, 0, 512);
+        check_timed_gate(d, 3, 512);
+        check_timed_gate(d, 65535, 1);
+      end loop;
+      for d in 509 to 512 loop check_timed_gate(d, 0, 512); end loop;
+      for d in 1021 to 1025 loop check_timed_gate(d, 0, 512); end loop;
+      check_timed_gate(0, 0, 512);
+      check_timed_gate(1, 0, 512);
+      report "PASS RAW1 timer " & natural'image(total) & " gates at phase " & natural'image(phase_ps);
+      finish;
+    end if;
 
     accept_gate;
     send_samples(0, 9);

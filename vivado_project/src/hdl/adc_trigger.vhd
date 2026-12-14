@@ -206,7 +206,9 @@ begin
             wrdata_raw <= '0';
 
           when Counting1 =>
-            if counter_raw = 0 then
+            -- Both stages use the same delay timer. For a short gate leave
+            -- this stage at zero before decrementing an unsigned zero.
+            if counter_raw = 0 or delay_count = 0 then
               delay_state <= Counting2;
             else
               delay_count <= delay_count - 1;
