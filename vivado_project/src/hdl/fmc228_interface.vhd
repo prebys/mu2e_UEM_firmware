@@ -35,8 +35,8 @@ entity fmc228_interface is
   port (
     u : out std_logic_vector(2 downto 0);
     trig_in : in std_logic;
+    trig_in_card1 : in std_logic;
     trig_out : out std_logic;
-    ext_trigger_select : out std_logic;
 
     clk20mhz : in std_logic;
     bco : in std_logic_vector(47 downto 0);
@@ -90,7 +90,7 @@ entity fmc228_interface is
     adc_data2 : out std_logic_vector(63 downto 0);
     adc_data3 : out std_logic_vector(63 downto 0);
 
-    oself_trig : out std_logic;
+    amc_trig : out std_logic;
     oack : out std_logic;
 
     busclk : in std_logic;
@@ -169,30 +169,6 @@ architecture RTL of fmc228_interface is
       clk : in std_logic;
       lane_sync : out std_logic_vector(31 downto 0)
     );
-  end component;
-
-  component adc_trigger
-  port (
-    clk : in std_logic;
-    adc_fd : in std_logic_vector(3 downto 0);
-    ext_trig : in std_logic;   
-    -- inhibit : in std_logic;   
-    mask : in std_logic_vector(7 downto 0);
-    pres : in std_logic_vector(15 downto 0);
-    delay : in std_logic_vector(31 downto 0);
-    trig : out std_logic;
-    wrdata : out std_logic;
-    wrdata_raw : out std_logic;
-    outrst : out std_logic;
-    ibusy : in std_logic;
-    outevn_number : out std_logic_vector(31 downto 0);
-    algorithm : out std_logic_vector(7 downto 0);
-    trigger_counter_out : out unsigned(3 downto 0);
-    recognized_count : out unsigned(31 downto 0) := (others => '0');
-    admitted_count : out unsigned(31 downto 0) := (others => '0');
-    gate_reset : in std_logic := '0';
-    gate_accept : out std_logic := '0'
-  );
   end component;
 
   component adc_buffer_pool
@@ -506,9 +482,11 @@ end component;
   signal threshold_adc0 : std_logic_vector(31 downto 0) := ( others => '0' );
   signal threshold_adc1 : std_logic_vector(31 downto 0) := ( others => '0' );
 
-  signal adc_fd_r : std_logic_vector(3 downto 0);
+  signal adc_fd_meta, adc_fd_r : std_logic_vector(3 downto 0) := (others => '0');
+  signal selected_ext_level, event_request_last, amc_trig_reg : std_logic := '0';
+  signal ext_to_gmii, amc_to_bus : std_logic_vector(1 downto 0) := "00";
   signal trigger_output : std_logic;
-  signal trigger_mask : std_logic_vector(7 downto 0);
+  signal trigger_mask : std_logic_vector(7 downto 0) := (others => '0');
   signal ext_trigger_select_reg : std_logic := '0';
   signal trigger_delay : std_logic_vector(31 downto 0);
   signal trigger_algorithm : std_logic_vector(7 downto 0);
@@ -605,20 +583,28 @@ end component;
   signal event_module_counter2 : unsigned(3 downto 0):= ( others => '0' );
   signal event_module_counter3 : unsigned(3 downto 0):= ( others => '0' );
 
-  signal trigger_recognized, gate_admitted : unsigned(31 downto 0);
-  signal adc_diag, adc_diag_sample : std_logic_vector(95 downto 0);
+  signal trigger_gray, trigger_gray_meta, trigger_gray_sync : unsigned(3 downto 0) := (others => '0');
+  signal trigger_counter_bus : unsigned(3 downto 0);
+  attribute ASYNC_REG : string;
+  attribute ASYNC_REG of adc_fd_meta, adc_fd_r, ext_to_gmii, amc_to_bus : signal is "TRUE";
+  attribute ASYNC_REG of trigger_gray_meta, trigger_gray_sync : signal is "TRUE";
+
+  signal trigger_recognized, gate_admitted, gate_rejected : unsigned(31 downto 0);
+  signal adc_diag, adc_diag_sample : std_logic_vector(127 downto 0);
   signal readout_diag, readout_diag_sample : std_logic_vector(127 downto 0);
-  signal diag_latched : std_logic_vector(223 downto 0) := (others => '0');
+  signal diag_latched : std_logic_vector(255 downto 0) := (others => '0');
   signal diag_request, diag_busy, diag_valid : std_logic := '0';
   signal adc_diag_ready, readout_diag_ready : std_logic;
   signal gate_busy, gate_reset, gate_accept, event_reset, event_request, event_finished : std_logic;
 
 begin
 
-  adc_diag <= evn_number & std_logic_vector(gate_admitted) & std_logic_vector(trigger_recognized);
+  -- All three decision counters enter the same ADC snapshot on the same edge.
+  adc_diag <= std_logic_vector(gate_rejected) & evn_number &
+              std_logic_vector(gate_admitted) & std_logic_vector(trigger_recognized);
 
   adc_diag_imp : entity work.uem_counter_snapshot
-    generic map (width => 96)
+    generic map (width => 128)
     port map (
       source_clk => jesd204_core_clk, bus_clk => busclk, request => diag_request,
       counts => adc_diag,
@@ -739,12 +725,14 @@ begin
     lane_sync => lane_sync_adc1
   );
 
-  trig_imp : adc_trigger
+  trig_imp : entity work.adc_trigger
   port map (
     clk => jesd204_core_clk,
     adc_fd => adc_fd,
     ext_trig => trig_in,
-    -- inhibit => trigger_inhibit,
+    ext_trig_card1 => trig_in_card1,
+    ext_select => ext_trigger_select_reg,
+    selected_ext_level => selected_ext_level,
     mask => trigger_mask,
     pres => trigger_prescale,
     delay => trigger_delay,
@@ -758,12 +746,34 @@ begin
     trigger_counter_out => trigger_counter,
     recognized_count => trigger_recognized,
     admitted_count => gate_admitted,
+    rejected_count => gate_rejected,
     gate_reset => gate_reset,
     gate_accept => gate_accept
   );
   
-  oself_trig <= trigger_output;
-  ext_trigger_select <= ext_trigger_select_reg;
+  -- Keep both inputs to the legacy AMC consumer, never to the ADC trigger.
+  -- In ACK builds the rising request is the readout-domain copy of gate_done.
+  process (gbe_stream_clk)
+  begin
+    if rising_edge(gbe_stream_clk) then
+      ext_to_gmii <= ext_to_gmii(0) & selected_ext_level;
+      event_request_last <= event_request;
+      amc_trig_reg <= ext_to_gmii(1) or (event_request and not event_request_last);
+    end if;
+  end process;
+  amc_trig <= amc_trig_reg;
+
+  -- Preserve the live low nibble at 0x70 without sampling a binary carry on
+  -- the bus clock. Use the 0x7c snapshot for full interval accounting.
+  process (jesd204_core_clk)
+  begin
+    if rising_edge(jesd204_core_clk) then
+      trigger_gray <= trigger_counter xor shift_right(trigger_counter, 1);
+    end if;
+  end process;
+  trigger_counter_bus <= trigger_gray_sync xor shift_right(trigger_gray_sync, 1) xor
+                         shift_right(trigger_gray_sync, 2) xor shift_right(trigger_gray_sync, 3);
+
   --g_bp : for i in 0 to 3 generate
   --  bp_imp : adc_buffer_pool
   --  generic map (
@@ -1072,11 +1082,16 @@ begin
   process ( busclk ) begin
     if ( busclk'event and busclk= '1' ) then
       if diag_busy = '1' and adc_diag_ready = '1' and readout_diag_ready = '1' then
-        diag_latched <= readout_diag_sample & adc_diag_sample;
+        diag_latched <= adc_diag_sample(127 downto 96) & readout_diag_sample &
+                        adc_diag_sample(95 downto 0);
         diag_busy <= '0';
         diag_valid <= '1';
       end if;
-      adc_fd_r <= adc_fd;
+      adc_fd_meta <= adc_fd;
+      adc_fd_r <= adc_fd_meta;
+      amc_to_bus <= amc_to_bus(0) & amc_trig_reg;
+      trigger_gray_meta <= trigger_gray;
+      trigger_gray_sync <= trigger_gray_meta;
       hmc_din_r <= hmc_din;
       lmk_din_r <= lmk_din;
       adc_din_r <= adc_din;
@@ -1182,7 +1197,7 @@ begin
             when address_fmc228_csr =>
               latched_data <= fmc228_csr(31 downto 24) &
                               adc_fd_r & fmc228_csr(19 downto 18) &
-                              trig_in & trig_busy & lmk_sysref_req &
+                              amc_to_bus(1) & trig_busy & lmk_sysref_req &
                               fmc228_csr(14 downto 12) &
                               hmc_ldo & fmc228_csr(10 downto 5) & 
                               lmk_status_ld & fmc228_csr(2 downto 0);
@@ -1226,6 +1241,7 @@ begin
             when x"0090" => latched_data <= diag_latched(159 downto 128);  -- Peak requests
             when x"0094" => latched_data <= diag_latched(191 downto 160);  -- Peak completions
             when x"0098" => latched_data <= diag_latched(223 downto 192);  -- Final events
+            when x"00a4" => latched_data <= diag_latched(255 downto 224);  -- Busy rejections
             when address_fmc228_trigger_pres =>
               latched_data <= x"0000" & trigger_prescale;
             when address_fmc228_trigger_delay =>
@@ -1262,7 +1278,7 @@ begin
               latched_data <= latched_adc_buffer_status(3);
             when address_trigger_counter =>
               latched_data <= x"0" & std_logic_vector(event_module_counter3) & std_logic_vector(event_module_counter2) & std_logic_vector(event_module_counter1) & 
-                std_logic_vector(event_start_counter3) & std_logic_vector(event_start_counter2) & std_logic_vector(event_start_counter1) & std_logic_vector(trigger_counter);
+                std_logic_vector(event_start_counter3) & std_logic_vector(event_start_counter2) & std_logic_vector(event_start_counter1) & std_logic_vector(trigger_counter_bus);
             when others =>
               latched_data <= x"f8f8f8f8";
 
@@ -1301,7 +1317,7 @@ begin
     end if;
   end process;
 
-  process ( jesd204_core_clk, trig_in ) begin -- @suppress "Superfluous signals in sensitivity list. The process is not sensitive to signal 'trig_in'."
+  process ( jesd204_core_clk ) begin
     if ( jesd204_core_clk'event and jesd204_core_clk = '1' ) then
       bco_counter <= bco;
     end if;

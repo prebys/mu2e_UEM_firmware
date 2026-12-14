@@ -19,10 +19,10 @@ architecture test of trigger_readout_tb is
   signal ev_busy, event_finished, peak_request, peak_done, previous_request : std_logic := '0';
   signal admit_readout, release_peak : std_logic := '1';
   signal wait_for_peak : std_logic := '0';
-  signal recognized, admitted : unsigned(31 downto 0);
+  signal recognized, admitted, rejected : unsigned(31 downto 0);
   signal completed : std_logic_vector(31 downto 0);
   signal event_counts, event_sample : std_logic_vector(127 downto 0);
-  signal gate_sample : std_logic_vector(95 downto 0);
+  signal gate_sample : std_logic_vector(127 downto 0);
   signal snapshot_request : std_logic := '0';
   signal gate_ready, event_ready : std_logic;
 begin
@@ -55,7 +55,8 @@ begin
       clk => adc_clk, adc_fd => "0000", ext_trig => input_trigger, mask => x"7f", pres => x"0000",
       delay => x"00000800", trig => gate_done, wrdata => open, wrdata_raw => open, outrst => open,
       ibusy => gate_busy, outevn_number => completed, algorithm => open, trigger_counter_out => open,
-      recognized_count => recognized, admitted_count => admitted, gate_reset => gate_reset
+      recognized_count => recognized, admitted_count => admitted, rejected_count => rejected,
+      gate_reset => gate_reset
     );
 
   formatter : entity work.event_module
@@ -89,9 +90,9 @@ begin
   end process;
 
   gate_counters : entity work.uem_counter_snapshot
-    generic map (width => 96)
+    generic map (width => 128)
     port map (adc_clk, bus_clk, snapshot_request,
-              std_logic_vector(completed) & std_logic_vector(admitted) & std_logic_vector(recognized),
+              std_logic_vector(rejected) & completed & std_logic_vector(admitted) & std_logic_vector(recognized),
               gate_ready, gate_sample);
 
   event_counters : entity work.uem_counter_snapshot
@@ -114,6 +115,9 @@ begin
       wait until gate_ready = '1' and event_ready = '1' for 200 ns;
       assert gate_ready = '1' and event_ready = '1' report "snapshot not acknowledged" severity failure;
       wait until rising_edge(bus_clk);
+      assert unsigned(gate_sample(31 downto 0)) =
+             unsigned(gate_sample(63 downto 32)) + unsigned(gate_sample(127 downto 96))
+        report "snapshot lost a trigger decision" severity failure;
     end procedure;
 
     procedure expect_count(sample : std_logic_vector; index, count : natural) is
@@ -135,6 +139,7 @@ begin
     for index in 0 to 2 loop
       expect_count(gate_sample, index, 16);
     end loop;
+    expect_count(gate_sample, 3, 0);
     for index in 0 to 3 loop
       expect_count(event_sample, index, expected_readouts);
     end loop;
@@ -163,6 +168,7 @@ begin
       expect_count(gate_sample, 0, 18);
       expect_count(gate_sample, 1, 17);
       expect_count(gate_sample, 2, 17);
+      expect_count(gate_sample, 3, 1);
       expect_count(event_sample, 0, 17);
       expect_count(event_sample, 3, 16);
 
@@ -194,7 +200,9 @@ begin
       wait for 10 us;
       take_snapshot;
       expect_count(gate_sample, 0, 21);
+      expect_count(gate_sample, 1, 20);
       expect_count(gate_sample, 2, 20);
+      expect_count(gate_sample, 3, 1);
       expect_count(event_sample, 0, 20);
       expect_count(event_sample, 3, 19);
     end if;
