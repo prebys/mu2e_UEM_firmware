@@ -59,27 +59,49 @@ entity uem_gate_handoff is
 end entity;
 
 architecture rtl of uem_gate_handoff is
+  signal trigger_catch, readout_catch : std_logic := '1';
   signal trigger_rst, readout_rst : std_logic_vector(1 downto 0) := "11";
   signal request_token, ack_token : std_logic := '0';
   signal req_sync, ack_sync, readout_ready_sync : std_logic_vector(1 downto 0) := "00";
   attribute ASYNC_REG : string;
+  attribute ASYNC_REG of trigger_catch, readout_catch : signal is "TRUE";
   attribute ASYNC_REG of trigger_rst, readout_rst, req_sync, ack_sync, readout_ready_sync : signal is "TRUE";
 begin
+  -- Keep asynchronous assertion at the two pulse catchers. Recovery
+  -- requires running ADC and GMII clocks for the token exchange. No
+  -- state machine, strobe or abort logic consumes a catcher directly.
   process (trigger_clk, reset)
   begin
     if reset = '1' then
-      trigger_rst <= "11";
+      trigger_catch <= '1';
     elsif rising_edge(trigger_clk) then
-      trigger_rst <= trigger_rst(0) & '0';
+      trigger_catch <= '0';
     end if;
   end process;
 
   process (readout_clk, reset)
   begin
     if reset = '1' then
-      readout_rst <= "11";
+      readout_catch <= '1';
     elsif rising_edge(readout_clk) then
-      readout_rst <= readout_rst(0) & '0';
+      readout_catch <= '0';
+    end if;
+  end process;
+
+  -- Synchronize both edges before distributing reset. In particular the
+  -- formatter and its cancellation edge detector must see one assertion
+  -- on the same readout clock, even if the CSR changes near that clock.
+  process (trigger_clk)
+  begin
+    if rising_edge(trigger_clk) then
+      trigger_rst <= trigger_rst(0) & trigger_catch;
+    end if;
+  end process;
+
+  process (readout_clk)
+  begin
+    if rising_edge(readout_clk) then
+      readout_rst <= readout_rst(0) & readout_catch;
     end if;
   end process;
 

@@ -35,7 +35,16 @@ analyze hep337dev "$hdl"/{iobus,fmc228,adc_spi,lmk_spi,hmc_spi}.vhd \
     "$here/jesd_model.vhd" "$here/../sim_udp/fifo_models.vhd" \
     "$hdl"/{adc_trigger,sumarea_module,event_module,uem_readout_control,uem_stream_adc,uem_acquisition_settings,uem_raw_readout,lfsr_n,gbe_stream_buffer}.vhd \
     "$hdl"/{peakfinding,peakdata_stream,fmc228_interface}.vhd
-analyze work "$here/reader_tb.vhd"
+analyze work "$here/reader_tb.vhd" "$here/reset_edges_tb.vhd"
+
+if [[ $simulator == ghdl ]]; then
+    "$compiler" -r --std=08 -frelaxed-rules reset_edges_tb --assert-level=error > reset.log 2>&1 ||
+        { cat reset.log; exit 1; }
+else
+    "$compiler" --std=2008 -L "$work" -e reset_edges_tb -r --exit-severity=error reset_edges_tb > reset.log 2>&1 ||
+        { cat reset.log; exit 1; }
+fi
+grep -o 'Synchronous reset edges, .*' reset.log
 
 run() {
     echo "Running $*"
@@ -67,8 +76,11 @@ run -ginclude_buffer=true -gscenario=acquiring
 run -ginclude_buffer=true -gscenario=zero -gquota=1 -graw_groups=128
 run -ginclude_buffer=true -gscenario=partial -greset_offset=0
 run -ginclude_buffer=true -gscenario=partial -greset_offset=12
-# Reset after the last word, immediately before and after the publishing edge.
-run -ginclude_buffer=true -gscenario=partial -greset_offset=144
+# Reset on either side of publication. The two-stage GMII synchronizer
+# delays assertion by two clocks. Also retain both previous test offsets.
+run -ginclude_buffer=true -gscenario=partial -greset_offset=142
+run -ginclude_buffer=true -gscenario=committed -greset_offset=143 -gretained=1
+run -ginclude_buffer=true -gscenario=committed -greset_offset=144 -gretained=1
 run -ginclude_buffer=true -gscenario=committed -greset_offset=145 -gretained=1
 # One subevent was already published when the second was interrupted.
 run -ginclude_buffer=true -gscenario=partial -gnsub=5 -greset_offset=155 -gretained=1
