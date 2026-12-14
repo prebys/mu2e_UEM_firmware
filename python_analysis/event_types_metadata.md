@@ -179,20 +179,30 @@ The parser comments describe this word as:
 
 - a leading `01` marker in the top bits
 - a 2-bit peak position code
-- a 28-bit counter
+- the low 28 bits of the coarse tick counter
 
-The 28-bit counter is converted to time in ns by multiplying by 4.
+Untagged historical captures and UEM data format 1 have 28-bit ticks.
+For UEM data format 2 the upper four bits come from the following value
+word. Use the `UEM Data Format` capture header and check it against the
+firmware identity before selecting the decoder. A short capture can have
+identical bytes under both layouts.
+
+Multiply the complete unsigned counter by 4 for the nominal coarse time in
+ns. Add the lane number for the nominal sample time in ns. The ROOT branches
+`peak_time_ns` and `peak_sample_time_ns` use signed 64-bit integers. The
+300,000,000-tick gate setting limit does not truncate the timestamp field.
 
 ### `peak_height_data_2`
 
-- Regex: `....0000`
+- Regex: `....0000` in format 1 and `....0.00` in format 2
 - Meaning: second 32-bit word of one peak-height record
 - Next: `peak_height_end`, `peak_height_data_1`
 
 The parser comments describe this word as:
 
-- upper 16 bits fixed at `0x0000`
-- lower 16 bits holding the signed peak height
+- bits 31:20 reserved and zero
+- bits 19:16 reserved and zero for format 1, or tick bits 31:28 in format 2
+- bits 15:0 holding the signed transport height
 
 ### `peak_height_end`
 
@@ -240,21 +250,25 @@ transport nibble when checking a sum against a RAW1 waveform.
 
 ### `peak_area_data_4`
 
-- Regex: `......0.`
+- Regex: `......0.` in format 1 and `........` in format 2
 - Meaning: time from trigger to the maximum peak
 - Next: `peak_area_data_5`
 
-The parser treats the lower 28 bits as a counter and converts to ns by multiplying by 4.
+In format 1 and untagged historical files, bits 31:28 of each of words 4–6
+are zero. In format 2 each word holds a complete unsigned 32-bit tick.
+Multiply by 4 for nominal ns. The ROOT time and width branches use signed
+64-bit integers. Identify headers and trailers only at record boundaries.
+Signed sums and timestamp words can contain marker values.
 
 ### `peak_area_data_5`
 
-- Regex: `......0.`
+- Regex: `......0.` in format 1 and `........` in format 2
 - Meaning: time from trigger to the beginning of the pulse
 - Next: `peak_area_data_6`
 
 ### `peak_area_data_6`
 
-- Regex: `......0.`
+- Regex: `......0.` in format 1 and `........` in format 2
 - Meaning: time from trigger to the end of the pulse
 - Next: `peak_area_end`, `peak_area_data_1`
 

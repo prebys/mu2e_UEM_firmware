@@ -5,6 +5,7 @@ import os
 import pstats
 from time import perf_counter
 
+from python_analysis.capture_file import CaptureSettings
 from python_analysis.dat_io import read_data_file
 from python_analysis.event_utils import iter_event_bytes, split_logical_events_on_subevent_reset
 from python_analysis.hex_check_classes import Event
@@ -15,27 +16,28 @@ NUM_EVENTS = 20
 TOP_N = 40
 
 
-def load_logical_events(file_name: str, limit: int) -> list[bytes]:
+def load_logical_events(file_name: str, limit: int) -> tuple[int | None, list[bytes]]:
     dir_name = os.path.dirname(os.path.realpath(__file__))
-    data, _, _ = read_data_file(dir_name, file_name)
+    data, _, headers = read_data_file(dir_name, file_name)
+    settings = CaptureSettings.from_headers(headers)
 
     logical_events: list[bytes] = []
     for raw_event in iter_event_bytes(data):
         logical_events.extend(split_logical_events_on_subevent_reset(raw_event))
         if len(logical_events) >= limit:
             break
-    return logical_events[:limit]
+    return settings.identity["uem_data_format"], logical_events[:limit]
 
 
 def main() -> None:
-    events = load_logical_events(TARGET_FILE, NUM_EVENTS)
+    data_format, events = load_logical_events(TARGET_FILE, NUM_EVENTS)
     if len(events) < NUM_EVENTS:
         raise ValueError(f"Only found {len(events)} logical events in {TARGET_FILE}.")
 
     profiler = cProfile.Profile()
     t1 = perf_counter()
     profiler.enable()
-    parsed_events = [Event(i + 1, event_bytes) for i, event_bytes in enumerate(events)]
+    parsed_events = [Event(i + 1, event_bytes, data_format=data_format) for i, event_bytes in enumerate(events)]
     profiler.disable()
     t2 = perf_counter()
 

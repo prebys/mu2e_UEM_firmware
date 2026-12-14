@@ -44,7 +44,7 @@ class CaptureSettings:
         if tagged:
             if not all(name in fields for name in _IDENTITY):
                 raise CaptureError("Incomplete UEM firmware identity in capture header")
-            if fields["UEM Data Format"] != "1":
+            if fields["UEM Data Format"] not in ("1", "2"):
                 raise CaptureError(f"Unsupported UEM data format {fields['UEM Data Format']!r}")
             if not re.fullmatch(r"v[0-9]+\.[0-9]+[a-zA-Z0-9._-]*", fields["UEM Firmware"]):
                 raise CaptureError("Invalid UEM firmware version")

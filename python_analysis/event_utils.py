@@ -19,6 +19,12 @@ RAW_WINDOW_HEADER_LEN = 12
 RAW_WINDOW_TRAILER = b"\xfe\xfe\xfe\xfe"
 RAW_WINDOW_MAX_GROUPS = 512
 RAW_WINDOW_GROUP_BYTES = 8
+PEAK_SECTION_START = b"\xef" * 4
+_PEAK_CHANNEL_HEADERS = tuple(bytes((0xee, 0xee, adc, 0xee)) + b"\xaa" * 4 + b"\xcc" * 4
+                              for adc in (3, 2, 1, 0))
+_HEIGHT_TO_AREA = b"\xce" * 4 + b"\xdd" * 4
+_AREA_TO_CHANNEL_END = b"\xde" * 4 + b"\xbb" * 4 + b"\xec" * 4
+_MAX_UDP_PAYLOAD = 8160
 
 
 def read_capture_header(data) -> tuple[list[str], int]:
@@ -55,36 +61,87 @@ def _subevent_content_start(data, start: int) -> int:
     return raw_start
 
 
-def find_event_trailer(data, start: int) -> int:
-    """Find the next event trailer outside any length-framed RAW1 sections."""
-    trailer = data.find(FULL_EVENT_TRAILER, start)
-    cursor = start
-    while trailer != -1:
-        raw_start = data.find(RAW_WINDOW_MARKER, cursor, trailer)
-        if raw_start == -1:
-            break
-        cursor = raw_start + len(RAW_WINDOW_MARKER)
-        sub_start = raw_start - SUBEVENT_HEADER_LEN
-        if (sub_start < start or data[sub_start:sub_start + len(SUBEVENT_START)] != SUBEVENT_START
-                or data[sub_start + 12:sub_start + 16] != bytes(4)):
-            continue
-        cursor = max(cursor, _subevent_content_start(data, sub_start))
-        if trailer < cursor:
-            trailer = data.find(FULL_EVENT_TRAILER, cursor)
-    return trailer
+def _record_boundary(data, start, stop, marker, record_bytes):
+    """A marker can end this section only in place of the next complete record."""
+    pos = start
+    while pos + len(marker) <= stop:
+        valid = (data[pos + 3] >> 6 == 1 if record_bytes == 8
+                 else data[pos + 2:pos + 4] == b"\x11\x11")
+        if not valid:
+            return pos if data[pos:pos + len(marker)] == marker else -1
+        pos += record_bytes
+    return -1
 
 
-def iter_subevent_matches(data, cursor: int = 0) -> Iterator[tuple[int, int]]:
-    """Yield `(start, end)` offsets, skipping RAW1 before scanning for a trailer."""
+def peak_layout(data, start: int) -> tuple[int, list[tuple[slice, slice]]] | None:
+    """Locate the end and four height/area payloads of a UEM peak section.
+
+    Both wire versions use 8-byte heights and 24-byte areas. Their interior
+    words can look like any trailer, including a complete event trailer. At a
+    record boundary, a valid height starts with 01 in bits 31:30 and an area
+    starts with 0x1111 in bits 31:16, so a trailer there is unambiguous.
+    """
+    if data[start:start + 4] != PEAK_SECTION_START:
+        return None
+    cursor = start + 4
+    stop = min(len(data), start + _MAX_UDP_PAYLOAD)
+    channels = []
+    for header in _PEAK_CHANNEL_HEADERS:
+        if data[cursor:cursor + len(header)] != header:
+            return None
+        heights = cursor + len(header)
+        split = _record_boundary(data, heights, stop, _HEIGHT_TO_AREA, 8)
+        if split == -1:
+            return None
+        areas = split + len(_HEIGHT_TO_AREA)
+        close = _record_boundary(data, areas, stop, _AREA_TO_CHANNEL_END, 24)
+        if close == -1:
+            return None
+        channels.append((slice(heights, split), slice(areas, close)))
+        cursor = close + len(_AREA_TO_CHANNEL_END)
+    end = cursor + len(SUBEVENT_END)
+    if data[cursor:end] != SUBEVENT_END:
+        return None
+    return end, channels
+
+
+def _subevent_spans(data, cursor):
+    """Use record widths for current packets. Retain archived layouts for recovery."""
     while True:
         start = data.find(SUBEVENT_START, cursor)
         if start == -1:
-            break
-        end = data.find(SUBEVENT_END, _subevent_content_start(data, start))
-        if end == -1:
-            break
-        cursor = end + len(SUBEVENT_END)
-        yield start, cursor
+            return
+        content = _subevent_content_start(data, start)
+        layout = peak_layout(data, content)
+        if layout is None:
+            trailer = data.find(SUBEVENT_END, content)
+            if trailer == -1:
+                return
+            cursor = trailer + len(SUBEVENT_END)
+        else:
+            cursor = layout[0]
+        yield start, cursor, layout is not None
+
+
+def find_event_trailer(data, start: int) -> int:
+    """Require an event trailer immediately after a complete subevent."""
+    cursor = start + len(EVENT_HEADER)
+    for packet, end, _ in _subevent_spans(data, cursor):
+        if packet != cursor:
+            # A missing subevent header must not swallow the next intact frame.
+            gap_trailer = data.find(FULL_EVENT_TRAILER, cursor, packet)
+            if gap_trailer != -1:
+                return gap_trailer
+        if data[end:end + len(EVENT_END)] == EVENT_END:
+            return end - len(SUBEVENT_END)
+        cursor = end
+    return -1
+
+
+def iter_subevent_matches(data, cursor: int = 0) -> Iterator[tuple[int, int]]:
+    """Yield subevent offsets, skipping in-band RAW1 and peak markers."""
+    for start, end, _ in _subevent_spans(data, cursor):
+        yield start, end
 
 
 def iter_event_matches(data, start_offset: int = 0) -> Iterator[tuple[int, int]]:
@@ -208,9 +265,10 @@ def split_logical_events_on_subevent_reset(event_bytes: bytes) -> list[bytes]:
 def _has_complete_subevents(frame: bytes, start: int) -> bool:
     cursor = start
     found = False
-    for subevent_start, end in iter_subevent_matches(frame, cursor):
-        if (subevent_start != cursor
-                or frame.find(SUBEVENT_START, _subevent_content_start(frame, subevent_start), end) != -1):
+    for subevent_start, end, structured in _subevent_spans(frame, cursor):
+        if subevent_start != cursor:
+            return False
+        if not structured and frame.find(SUBEVENT_START, _subevent_content_start(frame, subevent_start), end) != -1:
             return False
         cursor = end
         found = True
