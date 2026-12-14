@@ -152,6 +152,8 @@ typedef struct {
 #define FMC228_ADC0_SYNC         (*(volatile unsigned int *)(0xcf000028))
 #define FMC228_ADC1_SYNC         (*(volatile unsigned int *)(0xcf00002c))
 
+#define UEM_IDENTITY            ((volatile const unsigned int *)0xcf0000a8)
+
 #define FMC228_BUFFER_CH0       (*(volatile unsigned int *)(0xcf000080))
 #define FMC228_BUFFER_CH1       (*(volatile unsigned int *)(0xcf000084))
 #define FMC228_BUFFER_CH2       (*(volatile unsigned int *)(0xcf000088))
@@ -1323,13 +1325,25 @@ int cmd_xping(int argc,const char **argv) {
 }
 
 void print_version() {
-  __puts("\n\rPurdue debug monitor 1.02 - AMC502+XAUI+FMC228(1) version.\n\r");
+  __puts("\n\rPurdue debug monitor 1.03 - AMC502+XAUI+FMC228(1) version.\n\r");
   __puts("Built from monitor_amc502_fmc228.c\n\r");
   __puts("Built " __DATE__ " " __TIME__"\n\r\n\r");
 }
 
 int cmd_ver(int argc,const char **argv) {
   print_version();
+  /* Read the FPGA on demand. Boot must not depend on an FMC bus access. */
+  _puts("UEM identity ");
+  _print_hex_long(UEM_IDENTITY[0]);
+  _puts(" firmware ");
+  _print_hex_long(UEM_IDENTITY[1]);
+  _puts(" build ");
+  _print_hex_long(UEM_IDENTITY[2]);
+  _puts(" format ");
+  _print_hex_long(UEM_IDENTITY[3]);
+  _puts(" capabilities ");
+  _print_hex_long(UEM_IDENTITY[4]);
+  _puts("\n\r");
   return 0;
 }
 

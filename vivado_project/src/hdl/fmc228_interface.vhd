@@ -31,7 +31,8 @@ use hep337dev.iobus.ALL;
 use hep337dev.fmc228.ALL;
 
 entity fmc228_interface is
-  generic (experimental_gate_ack : boolean := false);
+  generic (experimental_gate_ack : boolean := false;
+           uem_build_id : natural := 0);
   port (
     u : out std_logic_vector(2 downto 0);
     trig_in : in std_logic;
@@ -1242,6 +1243,19 @@ begin
             when x"0094" => latched_data <= diag_latched(191 downto 160);  -- Peak completions
             when x"0098" => latched_data <= diag_latched(223 downto 192);  -- Final events
             when x"00a4" => latched_data <= diag_latched(255 downto 224);  -- Busy rejections
+            -- Read-only hardware identity. The build recipe allocates a fresh
+            -- nonzero ID for each routed image. Zero denotes a development build.
+            when x"00a8" => latched_data <= x"55454d31"; -- UEM1 register layout
+            when x"00ac" => latched_data <= x"001d0006"; -- major:minor
+            when x"00b0" => latched_data <= std_logic_vector(to_unsigned(uem_build_id, 32));
+            when x"00b4" => latched_data <= x"00000001"; -- data format
+            when x"00b8" =>
+              -- Bits 0..2: acknowledged readout, RAW1, trigger accounting.
+              if experimental_gate_ack then
+                latched_data <= x"00000007";
+              else
+                latched_data <= (others => '0');
+              end if;
             when address_fmc228_trigger_pres =>
               latched_data <= x"0000" & trigger_prescale;
             when address_fmc228_trigger_delay =>

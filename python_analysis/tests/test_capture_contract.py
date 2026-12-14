@@ -129,6 +129,9 @@ class CaptureContract(unittest.TestCase):
         self.assertEqual(tagged.identity["uem_build_id"], "29a60001")
         for invalid in (TAG[:1], TAG[:-1], TAG + TAG[:1], HEADER + HEADER[:1],
                         [s.replace("Format: 1", "Format: 9") for s in TAG],
+                        [s.replace("29a60001", "00000000") for s in TAG],
+                        [s.replace("00000007", "00000003") for s in TAG],
+                        [s.replace("v29.6", "v28.2") for s in TAG],
                         [s.replace("29a60001", "z") for s in TAG]):
             with self.assertRaises(CaptureError):
                 CaptureSettings.from_headers(invalid)

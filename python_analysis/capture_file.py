@@ -5,6 +5,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from python_analysis.firmware_identity import SUPPORTED
+
 
 class CaptureError(RuntimeError):
     """The given file cannot be used as a closed capture."""
@@ -49,6 +51,11 @@ class CaptureSettings:
             for name in ("UEM Build ID", "UEM Capabilities"):
                 if not re.fullmatch(r"[0-9a-f]{8}", fields[name]):
                     raise CaptureError(f"Invalid {name}")
+            if not 0 < int(fields["UEM Build ID"], 16) <= 0x7fffffff:
+                raise CaptureError("Unassigned UEM build ID")
+            expected = SUPPORTED.get(fields["UEM Firmware"])
+            if not expected or expected[1:] != (int(fields["UEM Data Format"]), int(fields["UEM Capabilities"], 16)):
+                raise CaptureError("Incompatible UEM firmware, data format or capabilities")
             identity.update((key, fields[name]) for name, key in _IDENTITY.items())
             identity["uem_data_format"] = int(fields["UEM Data Format"])
         digest = fields.get("Bitfile SHA-256")
