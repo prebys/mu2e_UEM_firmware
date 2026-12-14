@@ -12,13 +12,16 @@ entity sumarea_module is
     orst, owr_peak_sum : out std_logic;
     dout_sum : out std_logic_vector(31 downto 0);
     owr_peak_height : out std_logic;
-    dout_height : out std_logic_vector(63 downto 0)
+    dout_height : out std_logic_vector(63 downto 0);
+    clear_fifo : in std_logic := '0'
   );
 end entity;
 
 architecture stimulus of sumarea_module is
 begin
   -- Inject already-formed records. The peakfinding unit still owns both FIFO read ports.
+  -- The stimulus does not have the analyzer's first-write detector.
+  -- peakfinding also includes clear_fifo in this producer reset.
   orst <= rst;
   dout_height <= datain_org1 & datain_org0 & datain_org3 & datain_org2;
   dout_sum <= datain_org1 & datain_org0;
