@@ -153,6 +153,52 @@ class SetupCarrierTest(unittest.TestCase):
         self.assertIn("Raw ADC Enabled: 0\n", self.header.read_text())
         self.assertIn("Raw ADC Groups: 1\n", self.header.read_text())
 
+    def test_asymmetric_quota_change_keeps_every_intermediate_packet_legal(self):
+        p = adc_trigger_settings
+        h, a = p.PEAK_HEIGHT_LIMIT, p.PEAK_AREA_LIMIT
+        # Both profiles fit. With the previous area quota still in force,
+        # increasing the height quota first would reject a legal transition.
+        for old, new, order in (
+            ((2, 492), (490, 6), [a, h]),
+            ((490, 6), (2, 492), [h, a]),
+            ((2, 396), (100, 300), [h, a]),  # exact boundary
+            ((2, 402), (100, 300), [a, h]),
+            ((100, 300), (50, 150), [h, a]),
+        ):
+            with self.subTest(old=old, new=new), patch.multiple(
+                    p, peakhigh_count=new[0], peakarea_count=new[1]):
+                board = Board()
+                board.raw_supported = True
+                board.registers.update({h: old[0] - 1, a: old[1] - 1})
+                writes = []
+
+                def checked(line, **kwargs):
+                    if line.startswith("poke "):
+                        _, addr, data = line.split()
+                        addr = int(addr, 16)
+                        if addr in (h, a):
+                            other = board.registers[a if addr == h else h]
+                            self.assertLessEqual(42 + 4*(int(data, 16) + other + 2) + 14, 2040)
+                            writes.append(addr)
+                    return board.command(line, **kwargs)
+
+                p.apply_settings(checked)
+                self.assertEqual(writes, order)
+                self.assertEqual((board.registers[h]+1, board.registers[a]+1), new)
+
+    def test_quota_preflight_failure_stops_before_raw_or_profile_writes(self):
+        self.board.raw_supported = True
+        self.board.registers[adc_trigger_settings.RAW_CONTROL] = 7
+
+        def unavailable(line, **kwargs):
+            if line == "peek cf000058":
+                return "missing response"
+            return self.board.command(line, **kwargs)
+
+        with self.assertRaisesRegex(RuntimeError, "Missing readback"):
+            adc_trigger_settings.apply_settings(unavailable)
+        self.assertFalse(any(line.startswith(("poke ", "wspi ")) for line in self.board.commands))
+
     def test_raw_limit_checked_and_control_committed_after_window(self):
         self.board.raw_supported = True
         self.board.registers.update({adc_trigger_settings.PEAK_HEIGHT_LIMIT: 99,

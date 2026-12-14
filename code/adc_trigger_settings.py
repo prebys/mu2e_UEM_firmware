@@ -57,6 +57,8 @@ RAW_CONTROL_SIGNATURE = 0x52410000
 RAW_CONTROL_BUSY = 8
 PEAK_HEIGHT_LIMIT = 0xcf000054
 PEAK_AREA_LIMIT = 0xcf000058
+# The hardware stores each per-channel quota as a last-word index.
+PACKET_QUOTA_WORDS = 1976
 
 
 @dataclass(frozen=True)
@@ -137,7 +139,7 @@ def configure_raw(command, *, enabled: bool, channel: int, start_tick: int,
         raise RuntimeError("The loaded image does not support RAW1")
     if enabled:
         peak_words = read_register(command, PEAK_HEIGHT_LIMIT) + read_register(command, PEAK_AREA_LIMIT)
-        if 4 * peak_words + 2 * groups > 1976:
+        if 4 * peak_words + 2 * groups > PACKET_QUOTA_WORDS:
             raise ValueError("Raw ADC window and peak limits exceed the packet budget")
 
     if control & 1:
@@ -205,7 +207,7 @@ def validate_profile():
     if peakhigh_count % 2 or peakarea_count % 6:
         raise ValueError("Peak quotas must contain complete height and area records")
     raw_words = (waveform_length + 1) * 2 if raw_adc_enabled else 0
-    if 4 * (peakhigh_count - 1 + peakarea_count - 1) + raw_words > 1976:
+    if 4 * (peakhigh_count - 1 + peakarea_count - 1) + raw_words > PACKET_QUOTA_WORDS:
         raise ValueError("RAW1 window and peak limits exceed the packet budget")
 
 
@@ -215,6 +217,15 @@ def apply_settings(command):
     raw_control = _read_raw_control(command)
     if raw_control is None and raw_adc_enabled:
         raise RuntimeError("The loaded image does not support RAW1")
+    quotas = [(PEAK_HEIGHT_LIMIT, peakhigh_count - 1), (PEAK_AREA_LIMIT, peakarea_count - 1)]
+    if raw_control is not None:
+        # v29.9+ checks each write, even with RAW1 disarmed. Keep the
+        # usual height-first order unless the previous area quota would
+        # overflow. In that case the new area limit must be smaller, so
+        # applying it first can only reduce the previous packet size.
+        old_area = read_register(command, PEAK_AREA_LIMIT)
+        if 4 * (peakhigh_count - 1 + old_area) > PACKET_QUOTA_WORDS:
+            quotas.reverse()
     if raw_control is not None and raw_control & 1:
         _write_verified(command, RAW_CONTROL, raw_control & ~1)
     fpga_settings = {
@@ -224,9 +235,8 @@ def apply_settings(command):
         **({RAW_GROUPS: waveform_length + 1} if raw_control is None else {}),
         0xcf000038: (fpga_test_mode << 24) | 1,
         0xcf000050: int.from_bytes(peakfinding_thr.to_bytes(2, "big", signed=True), "big"),
-        PEAK_HEIGHT_LIMIT: peakhigh_count - 1,
-        PEAK_AREA_LIMIT: peakarea_count - 1,
     }
+    fpga_settings.update(quotas)
     thresholds = {
         0x249: lower_threshold & 0xff, 0x24a: (lower_threshold >> 8) & 0x1f,
         0x247: upper_threshold & 0xff, 0x248: (upper_threshold >> 8) & 0x1f,
