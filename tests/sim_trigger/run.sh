@@ -20,6 +20,7 @@ done
 "$ghdl" -a --std=08 --work=hep337dev -frelaxed-rules \
   "$hdl/iobus.vhd" "$hdl/fmc228.vhd" "$hdl/adc_trigger.vhd" "$hdl/event_module.vhd" \
   "$hdl/uem_readout_control.vhd" "$hdl/uem_raw_readout.vhd" "$hdl/peakdata_stream.vhd" \
+  "$hdl/uem_stream_adc.vhd" "$hdl/uem_acquisition_settings.vhd" \
   "$here/empty_peaks.vhd" "$hdl/fmc228_interface.vhd"
 "$ghdl" -a --std=08 -frelaxed-rules "$here/fmc_trigger_tb.vhd"
 for variant in -guse_ack=false -gbuild_id=0 -gbuild_id=1234 -gbuild_id=2147483647; do

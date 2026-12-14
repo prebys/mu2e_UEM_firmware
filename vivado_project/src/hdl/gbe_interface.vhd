@@ -35,7 +35,8 @@ generic (
     gateway : string := "192.168.40.1";
     jumpers : boolean := false;
     nstream : integer := 1;    
-    dhcp : boolean := false
+    dhcp : boolean := false;
+    experimental_gate_ack : boolean := false
   );
   port (
     busclk : in std_logic;
@@ -62,7 +63,9 @@ generic (
     gbe_stream_busy : out std_logic_vector(nstream-1 downto 0);
     gbe_stream_strobe : in std_logic_vector(nstream-1 downto 0);
     gbe_stream_data : in stream_data_array_t(nstream-1 downto 0);
-    gbe_stream_free : out stream_free_array_t(nstream-1 downto 0)
+    gbe_stream_free : out stream_free_array_t(nstream-1 downto 0);
+    stream_requested : out std_logic := '0';
+    stream_active_adc : in std_logic := '0'
   );
 end gbe_interface;
 
@@ -523,8 +526,8 @@ architecture RTL of gbe_interface is
   signal sendpkt_ports : std_logic_vector(31 downto 0) := x"00000000";
   signal sendpkt_dout : std_logic_vector(7 downto 0);
 
-  signal streampkt_csr : std_logic_vector(31 downto 0);
-  signal streampkt_daddr : std_logic_vector(31 downto 0);
+  signal streampkt_csr : std_logic_vector(31 downto 0) := (others => '0');
+  signal streampkt_daddr : std_logic_vector(31 downto 0) := (others => '0');
   signal streampkt_buffer_we : std_logic;
   signal streampkt_read_enable : std_logic;
   type streampkt_protocol_t is array(nstream-1 downto 0) of std_logic_vector(7 downto 0);
@@ -549,6 +552,26 @@ architecture RTL of gbe_interface is
   signal streampkt_ports : std_logic_vector(31 downto 0) := x"00000000";
   signal streampkt_gated_strobe : std_logic_vector(nstream-1 downto 0);
   signal streampkt_gated_wren : std_logic_vector(nstream-1 downto 0);
+
+  type stream_operation_t is (NoCommand, StreamOn, StreamOff, SetDestination, SetPorts);
+  type stream_state_t is (Stopped, OpeningTx, OpeningAdc, Streaming, ClosingAdc, DrainingTx);
+  signal stream_op, last_stream_op : stream_operation_t := NoCommand;
+  signal stream_state : stream_state_t := Stopped;
+  signal stream_wanted, stream_conflict, stream_starting, stream_stopping : std_logic := '0';
+  signal stream_tx_request, stream_adc_request, stream_tx_armed : std_logic := '0';
+  signal stream_adc_ack_sync : std_logic_vector(1 downto 0) := "00";
+  signal stream_tx_request_sync : std_logic_vector(2 downto 0) := "000";
+  signal endpoint_meta, endpoint_sync, endpoint_gmii : std_logic_vector(63 downto 0) := (others => '0');
+  signal endpoint_write_ok : std_logic;
+  signal stream_destination, stream_ports : stream_data_array_t(nstream-1 downto 0);
+  signal tx_status, tx_sample : std_logic_vector(65 downto 0);
+  signal tx_status_bus : std_logic_vector(65 downto 0) := "00" & x"ffff000000000000";
+  signal tx_status_request : std_logic := '1';
+  signal tx_status_ready : std_logic;
+
+  attribute ASYNC_REG : string;
+  attribute ASYNC_REG of stream_adc_ack_sync, stream_tx_request_sync : signal is "TRUE";
+  attribute ASYNC_REG of endpoint_meta, endpoint_sync : signal is "TRUE";
 
   signal icmp_reply_strobe : std_logic := '0';
   signal icmp_reply_protocol : std_logic_vector(7 downto 0);
@@ -873,6 +896,19 @@ begin
   );
 
   g_stream : for i in 0 to nstream-1 generate
+    managed : if experimental_gate_ack and i = 0 generate
+      streampkt_gated_strobe(i) <= gbe_stream_strobe(i) and stream_tx_armed;
+      streampkt_gated_wren(i) <= gbe_stream_wren(i) and stream_tx_armed;
+      stream_destination(i) <= endpoint_gmii(63 downto 32);
+      stream_ports(i) <= endpoint_gmii(31 downto 0);
+    end generate;
+    legacy : if not experimental_gate_ack or i /= 0 generate
+      streampkt_gated_strobe(i) <= gbe_stream_strobe(i) and streampkt_csr(16+i);
+      streampkt_gated_wren(i) <= gbe_stream_wren(i) and streampkt_csr(16+i);
+      stream_destination(i) <= streampkt_daddr;
+      stream_ports(i) <= streampkt_ports;
+    end generate;
+
     sb_imp : gbe_stream_buffer
     port map (
       rst => gbe_csr(30),
@@ -906,9 +942,9 @@ begin
       strobe => streampkt_strobe(i),
       busy => streampkt_busy(i),
       saddr => my_ip_address,
-      daddr => streampkt_daddr,
-      sport => streampkt_ports(31 downto 16),
-      dport => streampkt_ports(15 downto 0),
+      daddr => stream_destination(i),
+      sport => stream_ports(i)(31 downto 16),
+      dport => stream_ports(i)(15 downto 0),
       buffer_length => streampkt_buffer_length(i),
       buffer_cksum => streampkt_buffer_cksum(i),
       buffer_rden => streampkt_buffer_rden(i),
@@ -926,6 +962,147 @@ begin
   end generate;
 
   udp_busy <= udp_buffer_busy;
+
+  endpoint_write_ok <= '1' when not experimental_gate_ack or
+      (stream_state = Stopped and stream_op /= last_stream_op) else '0';
+
+  legacy_control : if not experimental_gate_ack generate
+    stream_requested <= streampkt_csr(16);
+  end generate;
+
+  managed_control : if experimental_gate_ack generate
+    -- Only the first bus edge of a command can accept or reject it. A held
+    -- start or endpoint write must never take effect when a stop finishes.
+    stream_op <= NoCommand when iobus.io_addr_strobe /= '1' or iobus.io_write_strobe /= '1' or
+                                masked_address /= base_address else
+                 SetDestination when iobus.io_address(15 downto 0) = address_streampkt_daddr else
+                 SetPorts when iobus.io_address(15 downto 0) = address_streampkt_ports else
+                 NoCommand when iobus.io_address(15 downto 0) /= address_streampkt_csr else
+                 StreamOn when iobus.io_write_data(16) = '1' else StreamOff;
+
+    stream_requested <= stream_adc_request;
+    stream_starting <= '1' when stream_wanted = '1' and stream_state /= Streaming else '0';
+    stream_stopping <= '1' when stream_wanted = '0' and stream_state /= Stopped else '0';
+
+    -- Arm the GMII path before admitting triggers. Stop in reverse order.
+    -- Each issued high request must be acknowledged even if a stop arrives
+    -- on the very next clock. Only the ADC can acknowledge the last event.
+    process (busclk)
+      variable wanted : std_logic;
+    begin
+      if rising_edge(busclk) then
+        stream_adc_ack_sync <= stream_adc_ack_sync(0) & stream_active_adc;
+        last_stream_op <= stream_op;
+        wanted := stream_wanted;
+        if stream_op /= last_stream_op then
+          case stream_op is
+            when StreamOn =>
+              if stream_state = Stopped and gbe_csr(30) /= '1' then
+                wanted := '1';
+                stream_conflict <= '0';
+              elsif stream_wanted = '0' then
+                stream_conflict <= '1';
+              end if;
+            when StreamOff =>
+              wanted := '0';
+              if stream_state = Stopped then stream_conflict <= '0'; end if;
+            when SetDestination | SetPorts =>
+              if stream_state = Stopped then
+                stream_conflict <= '0';
+              elsif (stream_op = SetDestination and streampkt_daddr /= iobus.io_write_data) or
+                    (stream_op = SetPorts and streampkt_ports /= iobus.io_write_data) then
+                stream_conflict <= '1';
+              end if;
+            when NoCommand => null;
+          end case;
+        end if;
+        stream_wanted <= wanted;
+
+        case stream_state is
+          when Stopped =>
+            if wanted = '1' then
+              stream_tx_request <= '1';
+              stream_state <= OpeningTx;
+            end if;
+          when OpeningTx =>
+            if tx_status_bus(65) = '1' then
+              if wanted = '1' then
+                stream_adc_request <= '1';
+                stream_state <= OpeningAdc;
+              else
+                stream_tx_request <= '0';
+                stream_state <= DrainingTx;
+              end if;
+            end if;
+          when OpeningAdc =>
+            if stream_adc_ack_sync(1) = '1' then
+              if wanted = '1' then
+                stream_state <= Streaming;
+              else
+                stream_adc_request <= '0';
+                stream_state <= ClosingAdc;
+              end if;
+            end if;
+          when Streaming =>
+            if wanted = '0' then
+              stream_adc_request <= '0';
+              stream_state <= ClosingAdc;
+            end if;
+          when ClosingAdc =>
+            if stream_adc_ack_sync(1) = '0' then
+              stream_tx_request <= '0';
+              stream_state <= DrainingTx;
+            end if;
+          when DrainingTx =>
+            if tx_status_bus(65) = '0' then
+              stream_state <= Stopped;
+            end if;
+        end case;
+      end if;
+    end process;
+
+    process (gmii_clk)
+    begin
+      if rising_edge(gmii_clk) then
+        -- The endpoint is held from before the request until after stop.
+        -- Let it settle for an extra GMII clock before capturing it.
+        endpoint_meta <= streampkt_daddr & streampkt_ports;
+        endpoint_sync <= endpoint_meta;
+        stream_tx_request_sync <= stream_tx_request_sync(1 downto 0) & stream_tx_request;
+        if stream_tx_request_sync(2) = '1' then
+          if stream_tx_armed = '0' then
+            endpoint_gmii <= endpoint_sync;
+            stream_tx_armed <= '1';
+          end if;
+        elsif gbe_stream_wren(0) = '0' and gbe_stream_strobe(0) = '0' and
+              streampkt_buffer_free(0) = x"ffff" and streampkt_data_available(0) = '0' and
+              streampkt_busy(0) = '0' and den = '0' and ethernet_crc = '0' then
+          -- Free credits return on descriptor retirement, before the FCS.
+          -- TX enable remains asserted through the final CRC byte.
+          stream_tx_armed <= '0';
+        end if;
+      end if;
+    end process;
+
+    -- Transfer completion with its matching free/lost count. Sampling the
+    -- binary counters directly at busclk could split a carry between reads.
+    tx_status <= stream_tx_armed & streampkt_busy(0) &
+                 streampkt_buffer_free(0) & streampkt_lost_packets(0) &
+                 streampkt_buffer_cksum(0) & streampkt_buffer_length(0);
+    tx_snapshot : entity work.uem_counter_snapshot
+      generic map (width => tx_status'length)
+      port map (gmii_clk, busclk, tx_status_request, tx_status, tx_status_ready, tx_sample);
+
+    process (busclk)
+    begin
+      if rising_edge(busclk) then
+        if tx_status_ready = '1' then
+          tx_status_bus <= tx_sample;
+          tx_status_request <= not tx_status_request;
+        end if;
+      end if;
+    end process;
+  end generate;
   
   process ( busclk ) begin
     if ( busclk'event and busclk = '1' ) then
@@ -971,9 +1148,9 @@ begin
             when address_streampkt_csr =>
               streampkt_csr <= iobus.io_write_data;
             when address_streampkt_ports =>
-              streampkt_ports <= iobus.io_write_data;
+              if endpoint_write_ok = '1' then streampkt_ports <= iobus.io_write_data; end if;
             when address_streampkt_daddr =>
-              streampkt_daddr <= iobus.io_write_data;
+              if endpoint_write_ok = '1' then streampkt_daddr <= iobus.io_write_data; end if;
             when address_txbuffer_status =>
               txbuffer_reset <= iobus.io_write_data(31);
               sendpkt_strobe <= iobus.io_write_data(30);
@@ -1017,14 +1194,33 @@ begin
               latched_data(23 downto 16+nstream) <= ( others => '0' );
               latched_data(16+nstream-1 downto 16) <= streampkt_csr(16+nstream-1 downto 16);
               latched_data(15 downto 0) <= streampkt_csr(15 downto 0);
+              if experimental_gate_ack then
+                latched_data(24) <= tx_status_bus(64);
+                latched_data(23) <= stream_stopping;
+                latched_data(22) <= stream_starting;
+                latched_data(21) <= stream_conflict;
+                if stream_state = Stopped then
+                  latched_data(16) <= '0';
+                else
+                  latched_data(16) <= '1';
+                end if;
+              end if;
             when address_streampkt_daddr =>
               latched_data <= streampkt_daddr;
             when address_streampkt_ports =>
               latched_data <= streampkt_ports;
             when address_streampkt_buffer =>
-              latched_data <= streampkt_buffer_cksum(0) & streampkt_buffer_length(0);
+              if experimental_gate_ack then
+                latched_data <= tx_status_bus(31 downto 0);
+              else
+                latched_data <= streampkt_buffer_cksum(0) & streampkt_buffer_length(0);
+              end if;
             when address_streampkt_status =>
-              latched_data <= streampkt_buffer_free(0) & streampkt_lost_packets(0);
+              if experimental_gate_ack then
+                latched_data <= tx_status_bus(63 downto 32);
+              else
+                latched_data <= streampkt_buffer_free(0) & streampkt_lost_packets(0);
+              end if;
             when address_arp_lookup_ip =>
               latched_data <= arp_lookup_ip;
             when address_arp_table_ip =>
@@ -1141,9 +1337,6 @@ begin
                                   iobus.io_address(15 downto 0) = address_streampkt_buffer
                              else '0';
 
-  streampkt_gated_strobe <= gbe_stream_strobe and streampkt_csr(16+nstream-1 downto 16);
-  streampkt_gated_wren <= gbe_stream_wren and streampkt_csr(16+nstream-1 downto 16);
-
   write_data <= txbuffer_read when txbuffer_addressed = '1' else
                 udp_buffer_data(0) when udp_buffer_addressed(0) = '1' else
                 udp_buffer_data(1) when udp_buffer_addressed(1) = '1' else
@@ -1188,7 +1381,7 @@ begin
   process ( eth_tx_source, arp_sender_ha,
             ethernet_source_ha, ip_saddr, icmp_reply_length, icmp_reply_protocol,
             arptab_lookup_hw_addr, sendpkt_daddr, sendpkt_length, sendpkt_protocol,
-            streampkt_daddr, arptab_lookup_hw_addr, streampkt_length, streampkt_protocol )
+            stream_destination, arptab_lookup_hw_addr, streampkt_length, streampkt_protocol )
     variable eth_dest_ha_v : std_logic_vector(47 downto 0);
     variable eth_dest_ip_v : std_logic_vector(31 downto 0);
     variable length_v : std_logic_vector(15 downto 0);
@@ -1215,7 +1408,7 @@ begin
     else
       for i in nstream-1 downto 0 loop
         if ( eth_tx_source(8+i) = '1' ) then
-          eth_dest_ip_v := streampkt_daddr;
+          eth_dest_ip_v := stream_destination(i);
           eth_dest_ha_v := arptab_lookup_hw_addr;
           length_v := streampkt_length(i);
           protocol_v := streampkt_protocol(i);

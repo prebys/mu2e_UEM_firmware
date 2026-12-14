@@ -29,6 +29,7 @@ use unisim.vcomponents.all;
 library hep337dev;
 use hep337dev.iobus.ALL;
 use hep337dev.fmc228.ALL;
+use work.uem_profile.all;
 
 entity fmc228_interface is
   generic (experimental_gate_ack : boolean := false;
@@ -101,7 +102,9 @@ entity fmc228_interface is
 
     event_start_counter1 : in unsigned(3 downto 0);
     event_start_counter2 : in unsigned(3 downto 0);
-    event_start_counter3 : in unsigned(3 downto 0)
+    event_start_counter3 : in unsigned(3 downto 0);
+    stream_requested : in std_logic := '0';
+    stream_active_adc : out std_logic := '0'
   );
 end fmc228_interface;
 
@@ -273,10 +276,10 @@ architecture RTL of fmc228_interface is
    clk_b : in std_logic;
    outdone : out std_logic;
    outwr : out std_logic;
-   --peakvalue : out std_logic_vector(15 downto 0); 
-   --sumvalue : out std_logic_vector(31 downto 0);
-   --outevn_number : out std_logic_vector(31 downto 0);
-   --outsumevn_number : out std_logic_vector(31 downto 0);
+   peakvalue : out std_logic_vector(15 downto 0);
+   sumvalue : out std_logic_vector(31 downto 0);
+   outevn_number : out std_logic_vector(31 downto 0);
+   outsumevn_number : out std_logic_vector(31 downto 0);
    --startprocess : in std_logic;
    dout : out std_logic_vector(31 downto 0)
     );
@@ -397,7 +400,9 @@ end component;
   constant address_raw_control : std_logic_vector(15 downto 0) := x"009c";
   constant address_raw_first_tick : std_logic_vector(15 downto 0) := x"00a0";
 
-  signal adc_buffer_csr : std_logic_vector(31 downto 0) := x"00000001";
+  signal bus_profile, adc_profile : settings_t;
+  signal config_status, readout_submax : std_logic_vector(31 downto 0);
+  signal profile_write, source_change, decision_busy, stream_enabled : std_logic;
   type adc_buffer_status_t is array(3 downto 0) of std_logic_vector(31 downto 0);
   signal adc_buffer_status : adc_buffer_status_t;
   signal latched_adc_buffer_status : adc_buffer_status_t;
@@ -439,7 +444,6 @@ end component;
   signal sync_sysref_req : std_logic;
   signal flasher : std_logic := '0';
   signal flash_count : unsigned(31 downto 0) := ( others => '0' );
-  signal trigger_prescale : std_logic_vector(15 downto 0);
 
   signal hmc_dout : std_logic_vector(31 downto 0);
   signal hmc_din : std_logic_vector(31 downto 0);
@@ -480,34 +484,19 @@ end component;
   signal trig_busy : std_logic;
   signal lane_sync_adc0 : std_logic_vector(31 downto 0);
   signal lane_sync_adc1 : std_logic_vector(31 downto 0);
-  signal threshold_adc0 : std_logic_vector(31 downto 0) := ( others => '0' );
-  signal threshold_adc1 : std_logic_vector(31 downto 0) := ( others => '0' );
 
   signal adc_fd_meta, adc_fd_r : std_logic_vector(3 downto 0) := (others => '0');
   signal selected_ext_level, event_request_last, amc_trig_reg : std_logic := '0';
   signal ext_to_gmii, amc_to_bus : std_logic_vector(1 downto 0) := "00";
   signal trigger_output : std_logic;
-  signal trigger_mask : std_logic_vector(7 downto 0) := (others => '0');
-  signal ext_trigger_select_reg : std_logic := '0';
-  constant max_gate_ticks : unsigned(31 downto 0) := to_unsigned(300000000, 32);
   constant address_gate_status : std_logic_vector(15 downto 0) := x"00bc";
-  signal trigger_delay : std_logic_vector(31 downto 0) := (others => '0');
-  signal gate_config_error : std_logic := '0';
   signal trigger_algorithm : std_logic_vector(7 downto 0);
   signal trigger_inhibit : std_logic;
 
-  signal raw_adc_length : std_logic_vector(31 downto 0) := x"00000001";
-  signal raw_first_tick : std_logic_vector(15 downto 0) := (others => '0');
   signal raw_config : std_logic_vector(46 downto 0);
-  signal raw_status : std_logic_vector(3 downto 0);
-  signal raw_config_write, raw_budget_ok, raw_enabled, raw_ready : std_logic;
-  signal raw_height_quota, raw_area_quota : std_logic_vector(8 downto 0);
+  signal raw_enabled, raw_ready : std_logic;
   signal read_height_quota, read_area_quota : std_logic_vector(31 downto 0);
-  signal evn_submax : std_logic_vector(31 downto 0);
 
-  signal thr_peakfinding : std_logic_vector(31 downto 0);
-  signal peakhigh_count : std_logic_vector(31 downto 0);
-  signal peakarea_count : std_logic_vector(31 downto 0);
 
   
   signal adc_buffer_stream_data : std_logic_vector(31 downto 0);
@@ -622,20 +611,45 @@ begin
       counts => readout_diag, ready => readout_diag_ready, sample => readout_diag_sample
     );
 
+  profile_write <= iobus.io_addr_strobe and iobus.io_write_strobe
+                   when masked_address = base_address else '0';
+
+  config_gen : entity work.uem_acquisition_settings
+    generic map (experimental_gate_ack => experimental_gate_ack)
+    port map (
+      bus_clk => busclk, adc_clk => jesd204_core_clk, readout_clk => gbe_stream_clk,
+      write_enable => profile_write, address => iobus.io_address(15 downto 0),
+      data => iobus.io_write_data, gate_reset => gate_reset, gate_accept => gate_accept,
+      gate_busy => gate_busy, bus_settings => bus_profile, adc_settings => adc_profile,
+      readout_height => read_height_quota, readout_area => read_area_quota,
+      readout_submax => readout_submax, config_status => config_status,
+      trigger_inhibit => source_change
+    );
+
+  decision_busy <= gate_busy or source_change;
   gate_ack_gen : if experimental_gate_ack generate
+    stream_control : entity work.uem_stream_adc
+      port map (
+        clk => jesd204_core_clk, gate_reset => gate_reset, stream_requested => stream_requested,
+        gate_accept => gate_accept, gate_busy => gate_busy, admission_enable => stream_enabled,
+        stream_active_adc => stream_active_adc
+      );
+
     handoff : entity work.uem_gate_handoff
       port map (
         trigger_clk => jesd204_core_clk, readout_clk => gbe_stream_clk,
-        reset => adc_buffer_csr(31), gate_done => trigger_output, event_finished => event_finished,
+        reset => bus_profile.buffer_csr(31), gate_done => trigger_output, event_finished => event_finished,
         gate_busy => gate_busy, gate_reset => gate_reset,
         readout_reset => event_reset, readout_request => event_request
       );
   end generate;
 
   legacy_gate_gen : if not experimental_gate_ack generate
+    stream_enabled <= '1';
+    stream_active_adc <= '0';
     gate_busy <= evn_busy;
     gate_reset <= '0';
-    event_reset <= adc_buffer_csr(31);
+    event_reset <= bus_profile.buffer_csr(31);
     event_request <= trigger_output;
   end generate;
 
@@ -735,16 +749,16 @@ begin
     adc_fd => adc_fd,
     ext_trig => trig_in,
     ext_trig_card1 => trig_in_card1,
-    ext_select => ext_trigger_select_reg,
+    ext_select => adc_profile.card,
     selected_ext_level => selected_ext_level,
-    mask => trigger_mask,
-    pres => trigger_prescale,
-    delay => trigger_delay,
+    mask => adc_profile.trigger_mask,
+    pres => adc_profile.prescale,
+    delay => adc_profile.gate_ticks,
     trig => trigger_output,
     wrdata => wr_data,
     wrdata_raw => open,
     outrst => fifo_rst,
-    ibusy => gate_busy,
+    ibusy => decision_busy,
     outevn_number => evn_number, 
     algorithm => trigger_algorithm,
     trigger_counter_out => trigger_counter,
@@ -752,7 +766,8 @@ begin
     admitted_count => gate_admitted,
     rejected_count => gate_rejected,
     gate_reset => gate_reset,
-    gate_accept => gate_accept
+    gate_accept => gate_accept,
+    admission_enable => stream_enabled
   );
   
   -- Keep both inputs to the legacy AMC consumer, never to the ADC trigger.
@@ -787,7 +802,7 @@ begin
   --    input_width => 64
   --  )
   --  port map (
-  --    rst => adc_buffer_csr(31),
+  --    rst => bus_profile.buffer_csr(31),
   --    clk_a => jesd204_core_clk,
   --    buffer_offset => adc_buffer_csr(adc_buffer_address_width-1 downto 0),
   --    wen_a => adc_dv(i/2),
@@ -817,141 +832,124 @@ begin
   fifo_adc_data_in(2) <= adc_data_out(2)(31 downto 0) & adc_data_out(2)(63 downto 32);
   fifo_adc_data_in(3) <= adc_data_out(3)(31 downto 0) & adc_data_out(3)(63 downto 32) ;      
 
-  -- Reserve enough space for four channels, their formatter overhead and
-  -- the waveform. The 13-bit UDP length limits the payload to 2040 words.
-  -- The equation leaves 64 words for headers, trailers and reader latency.
-  raw_budget_ok <= '1' when raw_adc_length(31 downto 10) = (31 downto 10 => '0') and
-                            unsigned(raw_adc_length(9 downto 0)) >= 1 and
-                            unsigned(raw_adc_length(9 downto 0)) <= 512 and
-                            peakhigh_count(31 downto 9) = (31 downto 9 => '0') and
-                            peakarea_count(31 downto 9) = (31 downto 9 => '0') and
-                            shift_left(resize(unsigned(peakhigh_count(8 downto 0)), 12) +
-                                       resize(unsigned(peakarea_count(8 downto 0)), 12), 1) +
-                              resize(unsigned(raw_adc_length(9 downto 0)), 12) <= 988 else '0';
-  raw_config_write <= '1' when iobus.io_addr_strobe = '1' and iobus.io_write_strobe = '1' and
-                               masked_address = base_address and iobus.io_address(15 downto 0) = address_raw_control and
-                               iobus.io_write_data(31 downto 3) = (31 downto 3 => '0') and
-                               (iobus.io_write_data(0) = '0' or raw_budget_ok = '1') else '0';
-  raw_config <= iobus.io_write_data(0) & iobus.io_write_data(2 downto 1) & raw_first_tick &
-                raw_adc_length(9 downto 0) & peakhigh_count(8 downto 0) & peakarea_count(8 downto 0);
+  -- RAW1 takes exactly the configuration used by the trigger on this edge.
+  raw_config <= adc_profile.raw_mode(0) & adc_profile.raw_mode(2 downto 1) &
+                adc_profile.first_tick & adc_profile.groups(9 downto 0) &
+                adc_profile.height_limit(8 downto 0) & adc_profile.area_limit(8 downto 0);
 
   raw_gen : if experimental_gate_ack generate
     raw_readout : entity work.uem_raw_readout
+      generic map (use_adc_settings => true)
       port map (
         bus_clk => busclk, adc_clk => jesd204_core_clk, readout_clk => gbe_stream_clk,
-        config_write => raw_config_write, config_in => raw_config, config_status => raw_status,
+        config_write => '0', config_in => raw_config, config_status => open,
         adc_reset => gate_reset, gate_accept => gate_accept, sample_valid => wr_data,
         -- These groups have the same lane order as peakfinding's data_org0 through data_org3.
         channel0 => adc_data_out(0), channel1 => adc_data_out(1),
         channel2 => adc_data_out(2), channel3 => adc_data_out(3),
         readout_reset => event_reset, request => evn_req1, ready => raw_ready,
-        enabled => raw_enabled, height_quota => raw_height_quota, area_quota => raw_area_quota,
+        enabled => raw_enabled, height_quota => open, area_quota => open,
         valid => adc_buffer_stream_wr, done => adc_buffer_stream_done, data => adc_buffer_stream_data
       );
   end generate;
 
   no_raw_gen : if not experimental_gate_ack generate
     raw_enabled <= '0';
-    raw_status <= (others => '0');
     adc_buffer_stream_wr <= '0';
     adc_buffer_stream_done <= '0';
     adc_buffer_stream_data <= (others => '0');
-    raw_height_quota <= (others => '0');
-    raw_area_quota <= (others => '0');
   end generate;
 
   raw_ready <= not evn_busy1;
-  read_height_quota <= std_logic_vector(resize(unsigned(raw_height_quota), 32)) when raw_enabled = '1' else peakhigh_count;
-  read_area_quota <= std_logic_vector(resize(unsigned(raw_area_quota), 32)) when raw_enabled = '1' else peakarea_count;
 
  pf_0_imp : peakfinding
     port map (
-      rst => fifo_rst,--adc_buffer_csr(31), --
+      rst => fifo_rst,--bus_profile.buffer_csr(31), --
       clk_a => jesd204_core_clk,  
       intrig => trigger_output, 
       inwr =>  wr_data, --adc_dv(0),
       inreq1 => peakfinding_req0, --peakfinding_req0, 
       ibusy => evn_busy,
       datain1 => fifo_adc_data_in(0), --adc_data_out(0), --
-      inthr => thr_peakfinding,
+      inthr => adc_profile.threshold,
       inpeakhigh_count => read_height_quota,
       inpeakarea_count => read_area_quota,
       clk_b => gbe_stream_clk,      
       outdone => peakfinding_done0,
       outwr => peakfinding_wr0,
-      --peakvalue => open, --peak_value,
-      --sumvalue => sum_value,
-      --outevn_number => peakfinding_evn,
-      --outsumevn_number => sum_evn,
+      peakvalue => open,
+      sumvalue => open,
+      outevn_number => open,
+      outsumevn_number => open,
       --startprocess => fifo_wr, --startdata,
       dout => peakfinding_data0
     );
     
  pf_1_imp : peakfinding
    port map (
-      rst => fifo_rst,--adc_buffer_csr(31), --
+      rst => fifo_rst,--bus_profile.buffer_csr(31), --
       clk_a => jesd204_core_clk,  
       intrig => peakfinding_req1, --trigger_output, 
       inwr => wr_data, -- adc_dv(0), --
       inreq1 => peakfinding_req1, 
       ibusy => evn_busy,
       datain1 => fifo_adc_data_in(1), --adc_data_out(1),
-      inthr => thr_peakfinding,
+      inthr => adc_profile.threshold,
       inpeakhigh_count => read_height_quota,
       inpeakarea_count => read_area_quota,
       clk_b => gbe_stream_clk,      
       outdone => peakfinding_done1,
       outwr => peakfinding_wr1,
-      --peakvalue => open, --peak_value,
-      --sumvalue => open, --sum_value,
-      --outevn_number => open, --peakfinding_evn,
-      --outsumevn_number => open, --sum_evn,
+      peakvalue => open,
+      sumvalue => open,
+      outevn_number => open,
+      outsumevn_number => open,
       --startprocess => fifo_wr, --startdata,
       dout => peakfinding_data1
     );
 
  pf_2_imp : peakfinding
    port map (
-     rst => fifo_rst,--adc_buffer_csr(31), --
+     rst => fifo_rst,--bus_profile.buffer_csr(31), --
      clk_a => jesd204_core_clk,  
      intrig => peakfinding_req2, --trigger_output, 
      inwr => wr_data, --adc_dv(1), --
      inreq1 => peakfinding_req2, 
      ibusy => evn_busy,
      datain1 => fifo_adc_data_in(2), --adc_data_out(2),
-     inthr => thr_peakfinding,
+     inthr => adc_profile.threshold,
      inpeakhigh_count => read_height_quota,
      inpeakarea_count => read_area_quota,
      clk_b => gbe_stream_clk,      
      outdone => peakfinding_done2,
      outwr => peakfinding_wr2,
-     --peakvalue => open, --peak_value,
-     --sumvalue => open, --sum_value,
-     --outevn_number => open, --peakfinding_evn,
-     --outsumevn_number => open, --sum_evn,
+     peakvalue => open,
+     sumvalue => open,
+     outevn_number => open,
+     outsumevn_number => open,
      --startprocess => fifo_wr, --startdata,
      dout => peakfinding_data2
     );
 
  pf_3_imp : peakfinding
    port map (
-    rst => fifo_rst,--adc_buffer_csr(31), --
+    rst => fifo_rst,--bus_profile.buffer_csr(31), --
     clk_a => jesd204_core_clk,  
     intrig => peakfinding_req3, --trigger_output, 
     inwr => wr_data, --adc_dv(1), --
     inreq1 => peakfinding_req3, 
     ibusy => evn_busy,
     datain1 => fifo_adc_data_in(3), --adc_data_out(3),
-    inthr => thr_peakfinding,
+    inthr => adc_profile.threshold,
     inpeakhigh_count => read_height_quota,
     inpeakarea_count => read_area_quota,
     clk_b => gbe_stream_clk,      
     outdone => peakfinding_done3,
     outwr => peakfinding_wr3,
-    --peakvalue => open, --peak_value,
-    --sumvalue => open, --sum_value,
-    --outevn_number => open, --peakfinding_evn,
-    --outsumevn_number => open, --sum_evn,
+    peakvalue => open,
+    sumvalue => open,
+    outevn_number => open,
+    outsumevn_number => open,
     --startprocess => fifo_wr, --startdata,
     dout => peakfinding_data3
    );
@@ -992,7 +990,7 @@ begin
     clk  => gbe_stream_clk,
     intrig  => event_request,
     inevntrig => evn_number,
-    inevn_submax => evn_submax,
+    inevn_submax => readout_submax,
     
     inbusy => '0',  -- Never pause a raw or peak transfer in progress.
 
@@ -1150,57 +1148,11 @@ begin
               if ( align_busy(1) = '0' ) then
                 do_cgs(1) <= iobus.io_write_data(0);
               end if;
-            when address_fmc228_adc0_thr =>
-              threshold_adc0 <= iobus.io_write_data;
-            when address_fmc228_adc1_thr =>
-              threshold_adc1 <= iobus.io_write_data;
-            when address_fmc228_buf_csr =>
-              adc_buffer_csr <= iobus.io_write_data;
-            when address_fmc228_trigger_mask =>
-              trigger_mask <= iobus.io_write_data(7 downto 0);
-            when address_ext_trigger_select =>
-              ext_trigger_select_reg <= iobus.io_write_data(0);
             when address_diag_control =>
               if iobus.io_write_data(0) = '1' and diag_busy = '0' then
                 diag_request <= not diag_request;
                 diag_busy <= '1';
               end if;
-            when address_fmc228_trigger_pres =>
-              trigger_prescale <= iobus.io_write_data(15 downto 0);
-            when address_fmc228_trigger_delay =>
-              if unsigned(iobus.io_write_data) > max_gate_ticks then
-                gate_config_error <= '1';
-              else
-                trigger_delay <= iobus.io_write_data;
-              end if;
-            when address_gate_status =>
-              -- Write one to clear. A later successful gate write must not
-              -- conceal an earlier rejected request from another observer.
-              if iobus.io_write_data(0) = '1' then
-                gate_config_error <= '0';
-              end if;
-            when address_fmc228_raw_adc =>
-              if raw_status(0) = '0' and raw_status(3) = '0' then
-                raw_adc_length <= iobus.io_write_data;
-              end if;
-            when address_raw_first_tick =>
-              if experimental_gate_ack and raw_status(0) = '0' and raw_status(3) = '0' and
-                 iobus.io_write_data(31 downto 16) = x"0000" then
-                raw_first_tick <= iobus.io_write_data(15 downto 0);
-              end if;
-            when address_fmc228_submax =>
-              evn_submax <= iobus.io_write_data;
-            when address_fmc228_thr_peakfinding =>
-              thr_peakfinding <= iobus.io_write_data;
-            when address_fmc228_peakhigh_count =>
-              if raw_status(0) = '0' and raw_status(3) = '0' then
-                peakhigh_count <= iobus.io_write_data;
-              end if;
-            when address_fmc228_peakarea_count =>
-              if raw_status(0) = '0' and raw_status(3) = '0' then
-                peakarea_count <= iobus.io_write_data;
-              end if;
-
             when others =>
           end case;
         end if;
@@ -1233,15 +1185,15 @@ begin
             when address_fmc228_adc1_lane =>
               latched_data <= lane_sync_adc1;
             when address_fmc228_adc0_thr =>
-              latched_data <= threshold_adc0;
+              latched_data <= bus_profile.adc0_threshold;
             when address_fmc228_adc1_thr =>
-              latched_data <= threshold_adc1;
+              latched_data <= bus_profile.adc1_threshold;
             when address_fmc228_buf_csr =>
-              latched_data <= adc_buffer_csr;
+              latched_data <= bus_profile.buffer_csr;
             when address_fmc228_trigger_mask =>
-              latched_data <= x"000000" & trigger_mask;
+              latched_data <= x"000000" & bus_profile.trigger_mask;
             when address_ext_trigger_select =>
-              latched_data <= (0 => ext_trigger_select_reg, others => '0');
+              latched_data <= (0 => bus_profile.card, others => '0');
             when address_diag_control =>
               latched_data <= (0 => diag_busy, 1 => diag_valid, others => '0');
               if experimental_gate_ack then
@@ -1258,45 +1210,46 @@ begin
             -- Read-only hardware identity. The build recipe allocates a fresh
             -- nonzero ID for each routed image. Zero denotes a development build.
             when x"00a8" => latched_data <= x"55454d31"; -- UEM1 register layout
-            when x"00ac" => latched_data <= x"001d0008"; -- major:minor
+            when x"00ac" => latched_data <= x"001d0009"; -- major:minor
             when x"00b0" => latched_data <= std_logic_vector(to_unsigned(uem_build_id, 32));
             when x"00b4" => latched_data <= x"00000002"; -- 32-bit peak timestamps
             when x"00b8" =>
               -- Bits 0..3: acknowledged readout, RAW1, trigger accounting, packet guard.
               -- Bit 4: short gates, 32-bit timestamps and checked gate writes.
               if experimental_gate_ack then
-                latched_data <= x"0000001f";
+                -- Bit 5: checked settings and coordinated stream drain.
+                latched_data <= x"0000003f";
               else
                 latched_data <= (others => '0');
               end if;
             when address_fmc228_trigger_pres =>
-              latched_data <= x"0000" & trigger_prescale;
+              latched_data <= x"0000" & bus_profile.prescale;
             when address_fmc228_trigger_delay =>
-              latched_data <= trigger_delay;
+              latched_data <= bus_profile.gate_ticks;
             when address_gate_status =>
-              latched_data <= (0 => gate_config_error, others => '0');
+              latched_data <= config_status;
             when address_fmc228_raw_adc =>
-              latched_data <= raw_adc_length;
+              latched_data <= bus_profile.groups;
             when address_raw_control =>
               if experimental_gate_ack then
-                latched_data <= x"5241000" & raw_status;
+                latched_data <= x"5241000" & config_status(3) & bus_profile.raw_mode;
               else
                 latched_data <= x"f8f8f8f8";
               end if;
             when address_raw_first_tick =>
               if experimental_gate_ack then
-                latched_data <= x"0000" & raw_first_tick;
+                latched_data <= x"0000" & bus_profile.first_tick;
               else
                 latched_data <= x"f8f8f8f8";
               end if;
             when address_fmc228_submax =>
-              latched_data <= evn_submax;
+              latched_data <= bus_profile.submax;
             when address_fmc228_thr_peakfinding =>
-              latched_data <= thr_peakfinding; 
+              latched_data <= bus_profile.threshold;
             when address_fmc228_peakhigh_count =>
-              latched_data <= peakhigh_count; 
+              latched_data <= bus_profile.height_limit;
             when address_fmc228_peakarea_count =>
-              latched_data <= peakarea_count; 
+              latched_data <= bus_profile.area_limit;
             when address_fmc228_stat_ch0 =>
               latched_data <= latched_adc_buffer_status(0);
             when address_fmc228_stat_ch1 =>

@@ -129,7 +129,8 @@ def configure_raw(command, *, enabled: bool, channel: int, start_tick: int,
                   groups: int) -> RawCaptureSettings:
     """Apply an idle raw window and return its readback for the capture header."""
     require_stream_off(command)
-    if not (0 <= channel <= 3 and 0 <= start_tick <= 65535 and 1 <= groups <= 512):
+    if (type(enabled) is not bool or any(type(v) is not int for v in (channel, start_tick, groups))
+            or not (0 <= channel <= 3 and 0 <= start_tick <= 65535 and 1 <= groups <= 512)):
         raise ValueError("Raw ADC channel, first tick or group count is out of range")
     control = _read_raw_control(command)
     if control is None:
@@ -178,10 +179,39 @@ def record_settings(raw_settings=None):
     write_settings("".join(f"{key}: {value}\n" for key, value in settings.items()))
 
 
+def validate_profile():
+    """Check the entire requested profile before changing the first register."""
+    if not isinstance(trigger_setting, str) or not re.fullmatch(r"[0-9a-fA-F]{1,2}", trigger_setting):
+        raise ValueError("Trigger mask must be a hexadecimal byte")
+    for name, value, low, high in (
+        ("subevents", n_subevn, 1, 100),
+        ("threshold", peakfinding_thr, -32768, 32767),
+        ("height words", peakhigh_count, 2, 512),
+        ("area words", peakarea_count, 6, 512),
+        ("RAW1 groups minus one", waveform_length, 0, 511),
+        ("RAW1 channel", raw_adc_channel, 0, 3),
+        ("RAW1 first tick", raw_adc_first_tick, 0, 65535),
+        ("test mode", fpga_test_mode, 0, 15),
+        ("fast detect low", lower_threshold, 0, 8191),
+        ("fast detect high", upper_threshold, 0, 8191),
+        ("fast detect dwell", dwell_time, 0, 65535),
+    ):
+        if type(value) is not int or not low <= value <= high:
+            raise ValueError(f"{name} must be an integer from {low} to {high}")
+    if lower_threshold > upper_threshold:
+        raise ValueError("Fast detect low threshold exceeds the high threshold")
+    if type(raw_adc_enabled) is not bool:
+        raise ValueError("RAW1 enable must be boolean")
+    if peakhigh_count % 2 or peakarea_count % 6:
+        raise ValueError("Peak quotas must contain complete height and area records")
+    raw_words = (waveform_length + 1) * 2 if raw_adc_enabled else 0
+    if 4 * (peakhigh_count - 1 + peakarea_count - 1) + raw_words > 1976:
+        raise ValueError("RAW1 window and peak limits exceed the packet budget")
+
+
 def apply_settings(command):
+    validate_profile()
     check_gate(command, trigger_delay)
-    if n_subevn < 1:
-        raise ValueError("At least one subevent is required")
     raw_control = _read_raw_control(command)
     if raw_control is None and raw_adc_enabled:
         raise RuntimeError("The loaded image does not support RAW1")

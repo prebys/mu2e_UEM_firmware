@@ -81,7 +81,7 @@ class GateLimitTest(unittest.TestCase):
 #define _ishexdigit(c) isxdigit(c)
 #define _atoh(s) ((unsigned int) strtoul((s), NULL, 16))
 static void _print_hex_long(unsigned int value) {printf("%08x", value);}
-static unsigned int UEM_IDENTITY[] = {0x55454d31, 0x001d0008, 1, 2, 31};
+static unsigned int UEM_IDENTITY[] = {0x55454d31, 0x001d0008, 1, 2, 31, 0};
 static unsigned int gate=25000, writes, ignore;
 static void write_reg(unsigned int addr, unsigned int value) {
   if (addr!=0xcf000044) abort();

@@ -255,24 +255,32 @@ int cmd_peek(int argc,const char **argv) {
   return 0;
 }
 
-/* Do not let the monitor's wrapping hexadecimal conversion turn a gate
- * request wider than 32 bits into a different, apparently valid setting. */
+/* Validate the whole hexadecimal token before a checked setting write. */
 static int parse_gate(const char *word, unsigned int *result) {
   const char *p = word;
-  unsigned int digits = 0;
+  unsigned int value = 0;
   if (!*p) return 0;
-  while (*p == '0') ++p;
   while (*p) {
-    if (!_ishexdigit(*p++) || ++digits > 8) return 0;
+    unsigned int ch = *p++;
+    if (!_ishexdigit(ch) || value > 0x0fffffff) return 0;
+    value = (value << 4) | (ch <= '9' ? ch - '0' : (ch | 32) - 'a' + 10);
   }
-  *result = _atoh(word);
+  *result = value;
   return 1;
 }
 
+static int checked_setting(unsigned int addr) {
+  return ((addr >= 0xcf000030 && addr <= 0xcf000058 && (addr & 3) == 0) ||
+          addr == 0xcf000078 || addr == 0xcf00009c || addr == 0xcf0000a0) &&
+         UEM_IDENTITY[0] == 0x55454d31 && (UEM_IDENTITY[4] & 0x20);
+}
+
 int cmd_poke(int argc,const char **argv) {
-  unsigned int addr, before, data, after;
+  unsigned int addr, before, data, after, expected, status, i;
+  int checked;
   if (argc != 3) return 1;
   addr = _atoh(argv[1]);
+  checked = checked_setting(addr);
   if (addr == 0xcf000044) {
     if (!parse_gate(argv[2], &data)) {
       _puts("Invalid hexadecimal gate value. Setting unchanged.\n\r");
@@ -289,12 +297,48 @@ int cmd_poke(int argc,const char **argv) {
       _puts("\n\r");
       return 1;
     }
+  } else if (checked) {
+    if (!parse_gate(argv[2], &data)) {
+      _puts("Invalid hexadecimal value. Setting unchanged.\n\r");
+      return 1;
+    }
   } else {
     data = _atoh(argv[2]);
   }
   before = *((volatile unsigned int *)addr);
   *((volatile unsigned int *)addr) = data;
-  if (addr == 0xcf000044) {
+  if (checked) {
+    /* cf0000bc is immediately after the five read-only identity words.
+     * A single pending transfer is bounded here even if the ADC clock stops.
+     * Bit 5 describes this write independently of sticky errors 0..2. */
+    for (i=0; i<4096; ++i) {
+      status = UEM_IDENTITY[5];
+      if (!(status & 8)) break;
+    }
+    if (status & 8) {
+      _puts("Settings acknowledgement timeout. Check clocks and readback.\n\r");
+      return 1;
+    }
+    if (status & 0x20) {
+      _puts("Setting rejected. Check range and retry at idle. Status ");
+      _print_hex_long(status);
+      _puts("\n\r");
+      return 1;
+    }
+    after = *((volatile unsigned int *)addr);
+    expected = data;
+    if (addr == 0xcf00009c) expected |= 0x52410000;
+    if (addr == 0xcf000038 && ((before | data) & 0x80000000)) {
+      /* An explicit recovery edge changes only the reset bit. */
+      expected = (data & 0x80000000) | (before & 0x7fffffff);
+    }
+    if (after != expected) {
+      _puts("Setting readback differs. Readback ");
+      _print_hex_long(after);
+      _puts("\n\r");
+      return 1;
+    }
+  } else if (addr == 0xcf000044) {
     after = *((volatile unsigned int *)addr);
     if (after != data) {
       _puts("Gate write rejected. Readback ");
@@ -858,11 +902,15 @@ int cmd_stream(int argc,const char **argv) {
   unsigned short dport = 0;
   unsigned short sport = 0;
   unsigned int daddr = 0;
+  unsigned int state = IOBUS_GBE_STREAMPKT_CSR;
   if ( argc == 1 ) {
     _print_ip_addr(IOBUS_GBE_STREAMPKT_DADDR);
     sport = IOBUS_GBE_STREAMPKT_PORTS>>16;
     dport = IOBUS_GBE_STREAMPKT_PORTS&0xffff;
-    _printf(" %d-->%d %s\n\r", sport, dport, (IOBUS_GBE_STREAMPKT_CSR&0x10000)?"on":"off" );
+    _printf(" %d-->%d %s\n\r", sport, dport, (state & 0x00010000) ? "on" : "off");
+    if (state & 0x00400000) _puts("Stream start pending.\n\r");
+    if (state & 0x00800000) _puts("Stream stop pending.\n\r");
+    if (state & 0x00200000) _puts("Stream command rejected. Retry at idle.\n\r");
     return 0;
   }
   for ( iarg=1; iarg<argc; iarg++ ) {
@@ -880,20 +928,27 @@ int cmd_stream(int argc,const char **argv) {
         if ( iarg < argc ) {
           dport = _atoi(argv[iarg]);
           if ( dport == 0 ) return 1;
-          sport = _nextport();
         }
       }
     }
   }
-  if ( daddr != 0 ) {
-    IOBUS_GBE_STREAMPKT_DADDR = daddr;
+  /* Address-bearing off is also used by setup to provision an idle link.
+   * Never rotate the source port or rewrite an open stream's endpoint. */
+  if (state & 0x00010000) {
+    if ((daddr && daddr != IOBUS_GBE_STREAMPKT_DADDR) ||
+        (dport && dport != (IOBUS_GBE_STREAMPKT_PORTS & 0xffff)) ||
+        ((state & 0x00800000) && mask == 0x00010000)) {
+      _puts("Stream change rejected. Retry at idle.\n\r");
+      return 1;
+    }
+  } else {
+    if (daddr) IOBUS_GBE_STREAMPKT_DADDR = daddr;
+    if (dport) {
+      sport = _nextport();
+      IOBUS_GBE_STREAMPKT_PORTS = ((unsigned int)sport << 16) | dport;
+    }
   }
-  if ( dport != 0 ) {
-    IOBUS_GBE_STREAMPKT_PORTS = (sport<<16)|dport;
-  }
-  if ( mask != 0xffffffff ) {
-    IOBUS_GBE_STREAMPKT_CSR = mask;
-  }
+  if (mask != 0xffffffff) IOBUS_GBE_STREAMPKT_CSR = mask;
   return 0;
 }
 
@@ -1366,7 +1421,7 @@ int cmd_xping(int argc,const char **argv) {
 }
 
 void print_version() {
-  __puts("\n\rPurdue debug monitor 1.04 - AMC502+XAUI+FMC228(1) version.\n\r");
+  __puts("\n\rPurdue debug monitor 1.05 - AMC502+XAUI+FMC228(1) version.\n\r");
   __puts("Built from monitor_amc502_fmc228.c\n\r");
   __puts("Built " __DATE__ " " __TIME__"\n\r\n\r");
 }

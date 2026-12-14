@@ -51,7 +51,8 @@ entity adc_trigger is
     rejected_count : out unsigned(31 downto 0) := (others => '0');
     ext_trig_card1 : in std_logic := '0';
     ext_select : in std_logic := '0';
-    selected_ext_level : out std_logic := '0'
+    selected_ext_level : out std_logic := '0';
+    admission_enable : in std_logic := '1'
   );
 end adc_trigger;
 
@@ -89,7 +90,7 @@ architecture RTL of adc_trigger is
   signal trigger_counter : unsigned(31 downto 0) := initial_admitted + initial_rejected;
   signal admission_counter : unsigned(31 downto 0) := initial_admitted;
   signal rejection_counter : unsigned(31 downto 0) := initial_rejected;
-  signal accepting : std_logic;
+  signal decision, accepting : std_logic;
 
   constant data_raw_count : integer := 1024;
   signal counter_raw : integer range 0 to data_raw_count - 1;
@@ -133,6 +134,11 @@ begin
         input_valid <= "00";
         armed <= '0';
         algorithm <= (others => '0');
+      elsif admission_enable /= '1' then
+        -- Require a low sampled after re-enable. A level already high
+        -- while disabled must not rearm on old lows in the synchronizer.
+        input_valid <= "00";
+        armed <= '0';
       elsif input_valid(1) = '0' or last_mask /= mask_sync or
             last_select /= select_sync(1) or mask_sync = x"ff" then
         -- Changing source or unmasking a high level is not an input edge.
@@ -155,12 +161,12 @@ begin
   rejected_count <= rejection_counter;
   outevn_number <= std_logic_vector(evn_number);
   trig <= '1' when delay_state = Trigger else '0';
-  accepting <= '1' when trig_out = '1' and gate_reset = '0' and
-                        delay_state = Idle and ibusy = '0' else '0';
+  decision <= trig_out and admission_enable and not gate_reset;
+  accepting <= '1' when decision = '1' and delay_state = Idle and ibusy = '0' else '0';
   gate_accept <= accepting;
 
-  -- All decisions consume the same registered pulse. A reset cancels a
-  -- pending decision and aborts a gate, but keeps the cumulative counters.
+  -- A stop masks pending decisions and lets an accepted gate finish.
+  -- Only explicit recovery reset aborts a gate. Counters are cumulative.
   process (clk)
   begin
     if rising_edge(clk) then
@@ -170,7 +176,7 @@ begin
         wrdata_raw <= '0';
         outrst <= '0';
       else
-        if trig_out = '1' then
+        if decision = '1' then
           trigger_counter <= trigger_counter + 1;
           if accepting = '0' then
             rejection_counter <= rejection_counter + 1;

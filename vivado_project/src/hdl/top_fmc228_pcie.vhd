@@ -283,6 +283,7 @@ architecture behavioral of top_fmc228_pcie is
   type stream_free_array_t is array(1 downto 0) of std_logic_vector(15 downto 0);
   
   signal gbe_stream_data : stream_data_array_t; --(1 downto 0);
+  signal stream_requested, stream_active_adc : std_logic;
   signal gbe_stream_free : stream_free_array_t; --(1 downto 0);
   
   signal udp_busy : std_logic_vector(1 downto 0);
@@ -413,7 +414,8 @@ generic (
     gateway : string := "192.168.40.1";
     jumpers : boolean := false;
     nstream : integer := 1;    
-    dhcp : boolean := false
+    dhcp : boolean := false;
+    experimental_gate_ack : boolean := false
   );
   port (
     busclk : in std_logic;
@@ -438,7 +440,9 @@ generic (
     gbe_stream_busy : out std_logic_vector(nstream-1 downto 0);
     gbe_stream_strobe : in std_logic_vector(nstream-1 downto 0);
     gbe_stream_data : in stream_data_array_t; --(nstream-1 downto 0);
-    gbe_stream_free : out stream_free_array_t --(nstream-1 downto 0)
+    gbe_stream_free : out stream_free_array_t;
+    stream_requested : out std_logic := '0';
+    stream_active_adc : in std_logic := '0'
   );
 end component;
 
@@ -515,7 +519,9 @@ end component;
 
     event_start_counter1 : in unsigned(3 downto 0);
     event_start_counter2 : in unsigned(3 downto 0);
-    event_start_counter3 : in unsigned(3 downto 0)
+    event_start_counter3 : in unsigned(3 downto 0);
+    stream_requested : in std_logic := '0';
+    stream_active_adc : out std_logic := '0'
     );
   end component;
 
@@ -836,7 +842,8 @@ begin
     gateway => "192.168.40.1",
     jumpers => false,
     nstream => 2,    
-    dhcp => false
+    dhcp => false,
+    experimental_gate_ack => experimental_gate_ack
   )
   port map (
     busclk => clk100mhz,
@@ -863,6 +870,8 @@ begin
     gbe_stream_busy => gbe_stream_busy,
     gbe_stream_strobe => gbe_stream_strobe,
     gbe_stream_data => gbe_stream_data,
+    stream_requested => stream_requested,
+    stream_active_adc => stream_active_adc,
     gbe_stream_free => gbe_stream_free
 
   );
@@ -924,6 +933,8 @@ begin
     gbe_stream_busy => gbe_stream_busy(0),
     gbe_stream_strobe => gbe_stream_strobe(0), --fmc_card0_stream_strobe, --
     gbe_stream_dout => gbe_stream_data(0), --fmc_card0_stream_data(0), --
+    stream_requested => stream_requested,
+    stream_active_adc => stream_active_adc,
     gbe_stream_free => gbe_stream_free(0),
     udp_busy => udp_busy,
 

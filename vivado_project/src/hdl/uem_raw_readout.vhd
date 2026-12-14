@@ -3,6 +3,7 @@ use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 
 entity uem_raw_readout is
+  generic (use_adc_settings : boolean := false);
   port (
     bus_clk, adc_clk, readout_clk : in std_logic;
     config_write : in std_logic;
@@ -25,6 +26,7 @@ architecture rtl of uem_raw_readout is
   signal config_tag_sync : std_logic_vector(2 downto 0) := (others => '0');
   signal config_ack_sync : std_logic_vector(1 downto 0) := (others => '0');
 
+  signal current_config : std_logic_vector(46 downto 0);
   signal gate_config : std_logic_vector(46 downto 0) := (others => '0');
   signal skip_ticks : unsigned(15 downto 0) := (others => '0');
   signal remaining, captured : unsigned(9 downto 0) := (others => '0');
@@ -45,6 +47,9 @@ architecture rtl of uem_raw_readout is
   attribute ASYNC_REG of config_meta, config_sync, config_tag_sync, config_ack_sync : signal is "TRUE";
   attribute ASYNC_REG of metadata_meta, metadata_sync : signal is "TRUE";
 begin
+  -- The integrated design supplies an already-acknowledged ADC-domain
+  -- settings bank. Standalone users retain the original bus handshake.
+  current_config <= config_in when use_adc_settings else config_adc;
   config_status <= (config_tag xor config_ack_sync(1)) & config_bus(45 downto 44) & config_bus(46);
 
   process (bus_clk)
@@ -81,10 +86,10 @@ begin
         captured <= (others => '0');
         remaining <= (others => '0');
       elsif gate_accept = '1' then
-        gate_config <= config_adc;
-        skip_ticks <= unsigned(config_adc(43 downto 28));
+        gate_config <= current_config;
+        skip_ticks <= unsigned(current_config(43 downto 28));
         captured <= (others => '0');
-        remaining <= unsigned(config_adc(27 downto 18));
+        remaining <= unsigned(current_config(27 downto 18));
       elsif gate_config(46) = '1' and sample_valid = '1' then
         if skip_ticks /= 0 then
           skip_ticks <= skip_ticks - 1;

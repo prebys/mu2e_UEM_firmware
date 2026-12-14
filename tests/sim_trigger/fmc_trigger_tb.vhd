@@ -12,9 +12,9 @@ entity fmc_trigger_tb is
   generic (
     use_ack : boolean := true;
     build_id : natural := 1234;
-    minor : natural := 8;
+    minor : natural := 9;
     data_format : natural := 2;
-    features : natural := 31
+    features : natural := 63
   );
 end entity;
 
@@ -24,7 +24,9 @@ architecture test of fmc_trigger_tb is
   signal fd : std_logic_vector(3 downto 0) := "0000";
   signal bus_port : iobus_t := ('0', '0', '0', x"00000000", "1111", x"00000000");
   signal bus_out : word;
-  signal bus_ready : std_logic;
+  signal bus_ready, stream_active : std_logic;
+  signal stream_on : std_logic := '1';
+  signal blocked : std_logic := '0';
   signal strobes, amc_edges : natural := 0;
 
   function bits(n : natural) return word is
@@ -39,6 +41,7 @@ begin
   dut : entity hep337dev.fmc228_interface
     generic map (experimental_gate_ack => use_ack, uem_build_id => build_id)
     port map (
+      stream_requested => stream_on, stream_active_adc => stream_active,
       u => open, trig_in => fmc0, trig_in_card1 => fmc1, trig_out => open,
       clk20mhz => '0', bco => (others => '0'),
       lmk_cs => open, lmk_sclk => open, lmk_sdi => open, lmk_sdo => '0',
@@ -49,7 +52,7 @@ begin
       adc_cs => open, adc_sck => open, adc_sdi => open, adc_sdo => "00",
       adc_spi_dir => open, adc_pdwn => open, adc_sync => open, adc_fd => fd,
       gte_refclk => adc_clk, sysref => "00", rx_p => x"00", rx_n => x"00",
-      gbe_stream_clk => eth_clk, gbe_stream_wren => open, gbe_stream_busy => '0',
+      gbe_stream_clk => eth_clk, gbe_stream_wren => open, gbe_stream_busy => blocked,
       gbe_stream_strobe => strobe, gbe_stream_dout => open, gbe_stream_free => x"ffff",
       udp_busy => "00", adc_clk => open, adc_valid => open,
       adc_data0 => open, adc_data1 => open, adc_data2 => open, adc_data3 => open,
@@ -76,6 +79,7 @@ begin
       wait until falling_edge(bus_clk);
       assert bus_ready = '1' report "write not acknowledged" severity failure;
       bus_port <= ('0', '0', '0', addr, "1111", value);
+      if addr /= x"cf00007c" then wait for 120 ns; end if;
     end procedure;
 
     procedure peek(addr, value : word; mask : word := x"ffffffff") is
@@ -130,7 +134,7 @@ begin
       wait;
     end if;
     read_only(x"cf0000b8", bits(features));
-    peek(x"cf0000bc", bits(0));
+    peek(x"cf0000bc", bits(0), bits(31));
     for i in 0 to 1025 loop
       poke(x"cf000044", bits(i));
       peek(x"cf000044", bits(i));
@@ -139,20 +143,20 @@ begin
     peek(x"cf000044", bits(299999999));
     poke(x"cf000044", bits(300000000));
     peek(x"cf000044", bits(300000000));
-    peek(x"cf0000bc", bits(0));
+    peek(x"cf0000bc", bits(0), bits(31));
     poke(x"cf000044", bits(300000001));
     peek(x"cf000044", bits(300000000));
-    peek(x"cf0000bc", bits(1));
+    peek(x"cf0000bc", bits(1), bits(1));
     poke(x"cf000044", bits(1022));
     poke(x"cf0000bc", bits(0));
-    peek(x"cf0000bc", bits(1));
+    peek(x"cf0000bc", bits(1), bits(1));
     poke(x"cf0000bc", bits(1));
-    peek(x"cf0000bc", bits(0));
+    peek(x"cf0000bc", bits(0), bits(31));
     poke(x"cf000044", x"ffffffff");
     peek(x"cf000044", bits(1022));
-    peek(x"cf0000bc", bits(1));
+    peek(x"cf0000bc", bits(1), bits(1));
     poke(x"cf0000bc", bits(1));
-    peek(x"cf0000bc", bits(0));
+    peek(x"cf0000bc", bits(0), bits(31));
     peek(x"cf00009c", x"52410000");
     peek(x"cf00007c", bits(4));
     peek(x"cf000078", bits(0));
@@ -209,6 +213,71 @@ begin
     snapshot;
     counts(4, 18, 3);
     assert strobes = 15 and amc_edges = 24 severity failure;
+    -- Hold the first header, stop in Counting1, then try to change each
+    -- active field. No write may take effect when the formatter resumes.
+    blocked <= '1';
+    fmc0 <= '1'; wait for 50 ns; fmc0 <= '0'; wait for 200 ns;
+    stream_on <= '0';
+    poke(x"cf000044", bits(1));
+    poke(x"cf00004c", bits(0));
+    poke(x"cf00003c", bits(255));
+    poke(x"cf000078", bits(1));
+    poke(x"cf000050", bits(100));
+    poke(x"cf000048", bits(512));
+    poke(x"cf00009c", bits(7));
+    peek(x"cf0000bc", x"00000032");
+    wait for 101 us;
+    assert stream_active = '1' and strobes = 15 severity failure;
+    snapshot;
+    peek(x"cf000084", bits(5));
+    peek(x"cf00008c", bits(3));
+    peek(x"cf000098", bits(3));
+    peek(x"cf000088", bits(4)); -- gate complete, header not yet sent
+    poke(x"cf000054", bits(49));
+    poke(x"cf000058", bits(149));
+    peek(x"cf0000bc", x"00000032");
+    blocked <= '0';
+    wait until stream_active = '0' for 20 us;
+    assert stream_active = '0' and strobes = 20 severity failure;
+    wait for 100 ns;
+    peek(x"cf0000bc", x"00000022");
+    poke(x"cf0000bc", bits(2));
+    peek(x"cf0000bc", bits(0), bits(31));
+    peek(x"cf000044", bits(25000));
+    peek(x"cf00004c", bits(4));
+    peek(x"cf00003c", bits(127));
+    peek(x"cf000078", bits(0));
+    peek(x"cf000050", bits(0));
+    peek(x"cf000048", bits(1));
+    peek(x"cf00009c", x"52410000");
+    peek(x"cf000054", bits(1));
+    peek(x"cf000058", bits(5));
+    snapshot;
+    counts(5, 18, 4);
+
+    -- Retry at idle. With the stream closed even an asserted input must
+    -- not start a new gate or be reinterpreted as an edge on restart.
+    poke(x"cf000044", bits(1));
+    poke(x"cf00004c", bits(0));
+    poke(x"cf000054", bits(49));
+    poke(x"cf000058", bits(149));
+    poke(x"cf000048", bits(512));
+    poke(x"cf00009c", bits(7));
+    peek(x"cf00009c", x"52410007");
+    peek(x"cf0000bc", bits(0));
+    fmc0 <= '1'; wait for 100 ns;
+    stream_on <= '1'; wait for 400 ns;
+    fmc0 <= '0'; wait for 100 ns;
+    snapshot;
+    counts(5, 18, 4);
+    fmc0 <= '1'; wait for 50 ns; fmc0 <= '0'; wait for 6 us;
+    snapshot;
+    peek(x"cf000080", bits(24));
+    peek(x"cf000084", bits(6));
+    peek(x"cf000088", bits(5));
+    peek(x"cf000098", bits(5));
+    assert strobes = 21 severity failure;
+    report "PASS frozen settings across gate and stalled header, pending stop, idle retry and one-tick RAW1 restart";
     report "PASS read-only identity (build " & natural'image(build_id) &
            "), both jacks, fast detect, AMC completion, frozen ADC counters and five subevents";
     stop;
