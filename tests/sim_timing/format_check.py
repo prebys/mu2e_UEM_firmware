@@ -43,20 +43,12 @@ def compile_path(target):
         analyzer = Path("sumarea_module.vhd")
         analyzer.write_text(source.replace(anchor, f'wire_tick <= x"{target - 23 + 5:08x}";'))
 
-    # Match the UDP regression's FIFO model and scratch adaptations. Exclude
-    # its record injector so that real ADC samples drive the production logic.
-    models = (UDP / "fifo_models.vhd").read_text()
-    assert models.count("entity sumarea_module is") == 1
-    Path("fifos.vhd").write_text(models[:models.rindex("library ieee;")])
-    for unit in ("peakfinding", "peakdata_stream"):
-        text = (HDL / (unit + ".vhd")).read_text()
-        text = re.sub(r"^ +count <= count - ?1;", "", text, flags=re.MULTILINE)
-        text = re.sub(r"(outreq[0-3] : out std_logic);", r"\1 := '0';", text)
-        Path(unit + ".vhd").write_text(text)
+    # Use real ADC processing and readout with only the FIFO IP modeled.
     units = ("uem_raw_readout", "event_module", "lfsr_n", "gbe_stream_buffer",
              "streampkt", "add8", "ipheader", "txether", "crc32")
     subprocess.run([GHDL, "-a", *FLAGS, "--work=common", HDL / "TextUtil.vhd"], check=True)
-    subprocess.run([GHDL, "-a", *FLAGS, "fifos.vhd", analyzer, "peakfinding.vhd", "peakdata_stream.vhd",
+    subprocess.run([GHDL, "-a", *FLAGS, UDP / "fifo_models.vhd", analyzer,
+                    HDL / "peakfinding.vhd", HDL / "peakdata_stream.vhd",
                     *(HDL / f"{name}.vhd" for name in units), UDP / "gmii_tb.vhd"], check=True)
 
 

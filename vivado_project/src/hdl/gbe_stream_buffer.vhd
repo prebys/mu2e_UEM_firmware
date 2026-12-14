@@ -31,6 +31,7 @@ entity gbe_stream_buffer is
     wen_a : in std_logic;
     din_a : in std_logic_vector(31 downto 0);
     strobe_a : in std_logic;
+    cancel_a : in std_logic := '0';
 
     busy : out std_logic;
 
@@ -202,7 +203,7 @@ begin
 
   -- A producer ignoring busy or violating framing must never publish
   -- a prefix or leave unreferenced words in front of a future packet.
-  accept_word <= '1' when rst = '0' and wen_a = '1' and strobe_a = '0' and
+  accept_word <= '1' when rst = '0' and cancel_a = '0' and wen_a = '1' and strobe_a = '0' and
                      discard = '0' and packet_words < payload_words and
                      words_free > reserve_words and queued < max_queued else '0';
   pkt_ram_we <= '1' when rst = '0' and packet_end = '1' and wen_a = '0' and
@@ -238,12 +239,12 @@ begin
           available := available + unsigned(packet_data(31 downto 18));
         end if;
 
-        if packet_end = '1' then
+        if packet_end = '1' or cancel_a = '1' then
           if pkt_ram_we = '1' then
             packet_start <= waddr;
-          else
-            -- Roll back unpublished data. Count only a real rejected
-            -- strobe, once, including when a full queue has since drained.
+          elsif packet_end = '1' or packet_words /= 0 or discard = '1' or wen_a = '1' then
+            -- Count a rejected strobe or a canceled partial packet once.
+            -- An idle reset must not affect committed descriptors or losses.
             waddr <= packet_start;
             available := available + packet_words;
             if lost_packets /= x"ffff" then

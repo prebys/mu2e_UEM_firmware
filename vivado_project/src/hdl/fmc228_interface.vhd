@@ -80,6 +80,7 @@ entity fmc228_interface is
     gbe_stream_wren : out std_logic;
     gbe_stream_busy : in std_logic;
     gbe_stream_strobe : out std_logic;
+    gbe_stream_abort : out std_logic := '0';
     gbe_stream_dout : out std_logic_vector(31 downto 0);
     gbe_stream_free : in std_logic_vector(15 downto 0);
 
@@ -280,8 +281,9 @@ architecture RTL of fmc228_interface is
    sumvalue : out std_logic_vector(31 downto 0);
    outevn_number : out std_logic_vector(31 downto 0);
    outsumevn_number : out std_logic_vector(31 downto 0);
-   --startprocess : in std_logic;
-   dout : out std_logic_vector(31 downto 0)
+   dout : out std_logic_vector(31 downto 0);
+   readout_reset : in std_logic := '0';
+   clear_data : in std_logic := '0'
     );
  end component;
 
@@ -525,6 +527,9 @@ end component;
   signal fifo_rden2 : std_logic;
   signal fifo_rden3 : std_logic;
   signal fifo_rst : std_logic;
+  signal peak_clear : std_logic := '0';
+  signal peak_clear_tail : std_logic_vector(2 downto 0) := "000";
+  signal previous_event_reset : std_logic := '1';
   signal fifo_adc_data_in : adc_data_t;
 
 
@@ -862,9 +867,45 @@ begin
 
   raw_ready <= not evn_busy1;
 
+  -- A zero-length gate bypasses the first sample write. Clear both
+  -- peak FIFOs for four ADC clocks without delaying its gate completion.
+  process (jesd204_core_clk)
+  begin
+    if rising_edge(jesd204_core_clk) then
+      if gate_reset = '1' then
+        peak_clear <= '1';
+        peak_clear_tail <= "000";
+      elsif gate_accept = '1' and adc_profile.gate_ticks = x"00000000" then
+        peak_clear <= '1';
+        peak_clear_tail <= "111";
+      else
+        peak_clear <= peak_clear_tail(2);
+        peak_clear_tail <= peak_clear_tail(1 downto 0) & '0';
+      end if;
+    end if;
+  end process;
+
+  -- Only acknowledged readout has a synchronized reset and cancels
+  -- formatter writes. Match its registered write and strobe latency.
+  -- A strobe issued before reset commits first.
+  abort_gen : if experimental_gate_ack generate
+    process (gbe_stream_clk)
+    begin
+      if rising_edge(gbe_stream_clk) then
+        previous_event_reset <= event_reset;
+        gbe_stream_abort <= event_reset and not previous_event_reset;
+      end if;
+    end process;
+  end generate;
+  legacy_abort_gen : if not experimental_gate_ack generate
+    gbe_stream_abort <= '0';
+  end generate;
+
  pf_0_imp : peakfinding
     port map (
-      rst => fifo_rst,--bus_profile.buffer_csr(31), --
+      rst => fifo_rst,
+      readout_reset => event_reset,
+      clear_data => peak_clear,
       clk_a => jesd204_core_clk,  
       intrig => trigger_output, 
       inwr =>  wr_data, --adc_dv(0),
@@ -887,7 +928,9 @@ begin
     
  pf_1_imp : peakfinding
    port map (
-      rst => fifo_rst,--bus_profile.buffer_csr(31), --
+      rst => fifo_rst,
+      readout_reset => event_reset,
+      clear_data => peak_clear,
       clk_a => jesd204_core_clk,  
       intrig => peakfinding_req1, --trigger_output, 
       inwr => wr_data, -- adc_dv(0), --
@@ -910,7 +953,9 @@ begin
 
  pf_2_imp : peakfinding
    port map (
-     rst => fifo_rst,--bus_profile.buffer_csr(31), --
+     rst => fifo_rst,
+     readout_reset => event_reset,
+     clear_data => peak_clear,
      clk_a => jesd204_core_clk,  
      intrig => peakfinding_req2, --trigger_output, 
      inwr => wr_data, --adc_dv(1), --
@@ -933,7 +978,9 @@ begin
 
  pf_3_imp : peakfinding
    port map (
-    rst => fifo_rst,--bus_profile.buffer_csr(31), --
+    rst => fifo_rst,
+    readout_reset => event_reset,
+    clear_data => peak_clear,
     clk_a => jesd204_core_clk,  
     intrig => peakfinding_req3, --trigger_output, 
     inwr => wr_data, --adc_dv(1), --
@@ -1210,7 +1257,7 @@ begin
             -- Read-only hardware identity. The build recipe allocates a fresh
             -- nonzero ID for each routed image. Zero denotes a development build.
             when x"00a8" => latched_data <= x"55454d31"; -- UEM1 register layout
-            when x"00ac" => latched_data <= x"001d0009"; -- major:minor
+            when x"00ac" => latched_data <= x"001d000a"; -- major:minor
             when x"00b0" => latched_data <= std_logic_vector(to_unsigned(uem_build_id, 32));
             when x"00b4" => latched_data <= x"00000002"; -- 32-bit peak timestamps
             when x"00b8" =>
@@ -1218,7 +1265,8 @@ begin
               -- Bit 4: short gates, 32-bit timestamps and checked gate writes.
               if experimental_gate_ack then
                 -- Bit 5: checked settings and coordinated stream drain.
-                latched_data <= x"0000003f";
+                -- Bit 6: coordinated reader reset and partial-packet cancellation.
+                latched_data <= x"0000007f";
               else
                 latched_data <= (others => '0');
               end if;

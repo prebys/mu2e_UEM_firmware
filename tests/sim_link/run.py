@@ -32,25 +32,8 @@ def compile_design(out, simulator):
         simulate = [exe, *opts, f"--work=work:{out / 'work'}", "--ieee-warnings=off-at-0", "-e"]
         run = ["link_tb", "-r", "--exit-severity=error", "link_tb"]
 
-    # As in sim_timing, keep the FIFO models and remove the test record
-    # injector, so that all peak records come from the real sumarea_module.
     models = HERE.parent / "sim_udp/fifo_models.vhd"
-    source = models.read_text()
-    if "entity sumarea_module is" in source:
-        models = Path("fifos.vhd")
-        models.write_text(source[:source.rindex("library ieee;")])
-    readers = []
-    for unit in ("peakfinding.vhd", "peakdata_stream.vhd"):
-        path = HDL / unit
-        source = path.read_text()
-        # Older readers have dead constrained decrements. Keep the same
-        # scratch-only adaptation as sim_udp until those counters are gone.
-        text, count = re.subn(r"^ +count <= count - ?1;", "", source, flags=re.MULTILINE)
-        if count:
-            assert count == (2 if unit == "peakfinding.vhd" else 4)
-            path = Path(unit)
-            path.write_text(re.sub(r"(outreq[0-3] : out std_logic);", r"\1 := '0';", text))
-        readers.append(path)
+    readers = [HDL / "peakfinding.vhd", HDL / "peakdata_stream.vhd"]
 
     def analyze_lib(lib, files):
         args = analyze.copy()

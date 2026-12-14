@@ -84,7 +84,7 @@ begin
   channels : for channel in 0 to 3 generate
     peak : entity work.peakfinding
       port map (
-        rst => fifo_rst, clk_a => adc_clk, intrig => '0', inwr => adc_wren(channel),
+        rst => fifo_rst, readout_reset => rst, clk_a => adc_clk, intrig => '0', inwr => adc_wren(channel),
         inreq1 => requests(channel), ibusy => '0', datain1 => samples(channel), inthr => threshold,
         inpeakhigh_count => std_logic_vector(resize(unsigned(hq), 32)),
         inpeakarea_count => std_logic_vector(resize(unsigned(aq), 32)), clk_b => clk,

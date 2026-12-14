@@ -12,9 +12,9 @@ entity fmc_trigger_tb is
   generic (
     use_ack : boolean := true;
     build_id : natural := 1234;
-    minor : natural := 9;
+    minor : natural := 10;
     data_format : natural := 2;
-    features : natural := 63
+    features : natural := 127
   );
 end entity;
 

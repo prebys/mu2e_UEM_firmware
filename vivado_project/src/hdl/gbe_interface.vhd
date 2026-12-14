@@ -62,6 +62,7 @@ generic (
     gbe_stream_wren : in std_logic_vector(nstream-1 downto 0);
     gbe_stream_busy : out std_logic_vector(nstream-1 downto 0);
     gbe_stream_strobe : in std_logic_vector(nstream-1 downto 0);
+    gbe_stream_abort : in std_logic_vector(nstream-1 downto 0) := (others => '0');
     gbe_stream_data : in stream_data_array_t(nstream-1 downto 0);
     gbe_stream_free : out stream_free_array_t(nstream-1 downto 0);
     stream_requested : out std_logic := '0';
@@ -296,6 +297,7 @@ architecture RTL of gbe_interface is
     wen_a : in std_logic;
     din_a : in std_logic_vector(31 downto 0);
     strobe_a : in std_logic;
+    cancel_a : in std_logic := '0';
     
     busy : out std_logic;
     
@@ -915,6 +917,7 @@ begin
       clk_a => gmii_clk,
       wen_a => streampkt_gated_wren(i),
       strobe_a => streampkt_gated_strobe(i),
+      cancel_a => gbe_stream_abort(i),
       din_a => gbe_stream_data(i),
       
       busy => gbe_stream_buffer_busy(i),

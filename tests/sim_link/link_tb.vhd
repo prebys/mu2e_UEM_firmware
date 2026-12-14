@@ -36,7 +36,7 @@ architecture test of link_tb is
   signal rx : std_logic_vector(7 downto 0) := x"00";
   signal txen, txerr : std_logic;
   signal txd : std_logic_vector(7 downto 0);
-  signal writes, strobes, busy, udp_busy : std_logic_vector(1 downto 0);
+  signal writes, strobes, busy, udp_busy, aborted : std_logic_vector(1 downto 0);
   signal payload : stream_data_array_t(1 downto 0);
   signal free : stream_free_array_t(1 downto 0);
   signal gates, frames, built, waits, tails : natural := 0;
@@ -65,6 +65,7 @@ begin
     generic map (nslave => 3)
     port map (bus_clk, master, idle, rd, ready, slave, slave_data, slave_ready);
 
+  aborted(1) <= '0';
   writes(1) <= '0';
   strobes(1) <= '0';
   payload(1) <= zero;
@@ -79,7 +80,7 @@ begin
       jumpered_address => (others => '0'), gmii_clk => gmii_clk, gmii_txd => txd,
       gmii_tx_en => txen, gmii_tx_er => txerr, gmii_rxd => x"00", gmii_rx_dv => '0',
       gmii_rx_er => '0', udp_busy => udp_busy, gbe_stream_clka => stream_clk,
-      gbe_stream_wren => writes, gbe_stream_strobe => strobes, gbe_stream_data => payload,
+      gbe_stream_abort => aborted, gbe_stream_wren => writes, gbe_stream_strobe => strobes, gbe_stream_data => payload,
       gbe_stream_busy => busy, gbe_stream_free => free,
       stream_requested => requested, stream_active_adc => active
     );
@@ -98,7 +99,7 @@ begin
       adc_sdo => "00", adc_spi_dir => open, adc_pdwn => open, adc_sync => open, adc_fd => "0000",
       gte_refclk => adc_clk, sysref => "00", rx_p => rx, rx_n => x"00",
       gbe_stream_clk => stream_clk, gbe_stream_wren => writes(0), gbe_stream_busy => busy(0) or stall,
-      gbe_stream_strobe => strobes(0), gbe_stream_dout => payload(0), gbe_stream_free => free(0),
+      gbe_stream_abort => aborted(0), gbe_stream_strobe => strobes(0), gbe_stream_dout => payload(0), gbe_stream_free => free(0),
       udp_busy => udp_busy, adc_clk => open, adc_valid => open,
       adc_data0 => open, adc_data1 => open, adc_data2 => open, adc_data3 => open,
       amc_trig => open, oack => ack, busclk => bus_clk, iobus => slave(2),
@@ -278,7 +279,7 @@ begin
     check(x"cf0000a8", x"55454d31");
     check(x"cf0000b0", bits(1234));
     check(x"cf0000b4", bits(2));
-    check(x"cf0000b8", bits(63));
+    check(x"cf0000b8", bits(127));
     check(status, zero);
     setting(x"cf000078", 1);
     setting(x"cf00003c", 127);

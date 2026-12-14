@@ -43,8 +43,9 @@ entity peakfinding is
     sumvalue : out std_logic_vector(31 downto 0);
     outevn_number : out std_logic_vector(31 downto 0);
     outsumevn_number : out std_logic_vector(31 downto 0);
-    --startprocess : in std_logic;
-    dout : out std_logic_vector(31 downto 0)
+    dout : out std_logic_vector(31 downto 0);
+    readout_reset : in std_logic := '0';
+    clear_data : in std_logic := '0'
   );
 end peakfinding;
 
@@ -165,8 +166,6 @@ architecture Behavioral of peakfinding is
 
 
 
-  constant word_count : integer := 1;
-  signal count : integer range 0 to word_count-1;
 
   signal data : std_logic_vector(63 downto 0);
 
@@ -213,7 +212,7 @@ architecture Behavioral of peakfinding is
   signal sumevn_number : std_logic_vector(31 downto 0);
   signal sumpeak_value : std_logic_vector(31 downto 0);
   signal inwrdata : std_logic;
-  signal fifo_rst : std_logic;
+  signal fifo_rst, producer_reset, fifo_reset : std_logic;
   --constant peak_count : integer := to_integer(unsigned(inpeakhigh_count));  --81;  --81; 
   --constant sum_count : integer := to_integer(unsigned(inpeakhigh_count));  --123;  --123; 
     
@@ -280,9 +279,14 @@ begin
  --  doutmax => datamax_value
  -- );
 
+ -- Normal gates keep the existing producer reset and FIFO clear on
+ -- acquisition start. A zero gate has no sample strobe to clear the FIFO.
+ producer_reset <= rst or clear_data;
+ fifo_reset <= fifo_rst or clear_data;
+
  sum_imp : sumarea_module
    port map (
-    rst => rst,
+    rst => producer_reset,
     clk_a => clk_a, 
     inwr => inwrdata,
     startplus => sumarea_startplus,
@@ -346,7 +350,7 @@ begin
 
   peakhighfifo_imp : peakhigh_fifo
     port map (
-        rst => fifo_rst, --rst,
+        rst => fifo_reset,
         wr_clk => clk_a,
         full => fifo_full_height,
         din => fifo_peakhigh_data, --peak_data_64bit, --peak_data,
@@ -360,7 +364,7 @@ begin
 
  sumareafifo_imp : sumarea_fifo
     port map (
-        rst => fifo_rst, --rst,
+        rst => fifo_reset,
         wr_clk => clk_a,
         full => fifo_full_sumarea,
         din => fifo_sumarea_data, --fifo_data_in,
@@ -374,19 +378,27 @@ begin
 
 
 
-  process ( rst, clk_b )
-    variable stat : std_logic_vector(31 downto 0);
+  -- The request and its history must reset on the same readout clock
+  -- as peakdata_stream. The ADC producer reset is not a readout enable.
+  process (clk_b)
   begin
-    if ( clk_b'event and clk_b = '1' ) then
-      last_inreq1 <= inreq1;
-      if ( rst = '1' ) then
+    if rising_edge(clk_b) then
+      if readout_reset = '1' then
+        state <= Idle;
+        last_inreq1 <= '0';
+        outdone <= '0';
+        outwr <= '0';
+        sumarea_startplus <= '0';
+        peakhigh_rden <= '0';
+        sumarea_rden <= '0';
       else
+        last_inreq1 <= inreq1;
         case state is
         when Idle =>
           outdone <= '0';
           outwr <= '0';
-          count <= word_count-1;
           sumarea_startplus <= '0';
+          peakhigh_rden <= '0';
           sumarea_rden <= '0';
           count_high <= unsigned(inpeakhigh_count); --peak_count - 1;
           count_sum <= unsigned(inpeakarea_count); --sum_count - 1; --peak_count - 1;
@@ -426,15 +438,12 @@ begin
           else
               outwr <= '0';
           end if;
-          --if( count = 0 ) then
           --if(peakhigh_empty = '1') then
           if(count_high = 0) then
               state <= SendDataPeakEndWait;
-              count <= word_count-1;
               --outwr <= '0';
               peakhigh_rden <= '0';
           else 
-              count <= count - 1;
               count_high <= count_high - 1;
               state <= SendDataPeak;
           end if;
@@ -476,7 +485,6 @@ begin
            end if;
 
           
-          --if( count = 0 ) then
           --if( sumarea_empty = '1') then
           if( count_sum = 0) then
                state <= SendDataSumEndWait;
@@ -484,7 +492,6 @@ begin
                --outwr <= '0';
 
            else 
-               count <= count - 1;
                count_sum <= count_sum - 1;
                state <= SendDataSum;
            end if;

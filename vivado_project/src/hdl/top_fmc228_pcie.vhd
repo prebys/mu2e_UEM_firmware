@@ -278,6 +278,7 @@ architecture behavioral of top_fmc228_pcie is
   signal gbe_stream_wren : std_logic_vector(1 downto 0);
   signal gbe_stream_busy : std_logic_vector(1 downto 0);
   signal gbe_stream_strobe : std_logic_vector(1 downto 0);
+  signal gbe_stream_abort : std_logic_vector(1 downto 0);
 
   type stream_data_array_t is array(1 downto 0) of std_logic_vector(31 downto 0);
   type stream_free_array_t is array(1 downto 0) of std_logic_vector(15 downto 0);
@@ -439,6 +440,7 @@ generic (
     gbe_stream_wren : in std_logic_vector(nstream-1 downto 0);
     gbe_stream_busy : out std_logic_vector(nstream-1 downto 0);
     gbe_stream_strobe : in std_logic_vector(nstream-1 downto 0);
+    gbe_stream_abort : in std_logic_vector(nstream-1 downto 0) := (others => '0');
     gbe_stream_data : in stream_data_array_t; --(nstream-1 downto 0);
     gbe_stream_free : out stream_free_array_t;
     stream_requested : out std_logic := '0';
@@ -496,6 +498,7 @@ end component;
     gbe_stream_clk : in std_logic;
     gbe_stream_wren : out std_logic;
     gbe_stream_strobe : out std_logic;
+    gbe_stream_abort : out std_logic := '0';
     gbe_stream_dout : out std_logic_vector(31 downto 0);
     gbe_stream_free : in std_logic_vector(15 downto 0);
     gbe_stream_busy : in std_logic;
@@ -834,6 +837,7 @@ begin
     iobus_ready => slave_ready(0)
   );
 
+  gbe_stream_abort(1) <= '0';
   gbe_imp : gbe_interface
   generic map (
     mac_address => "00:80:55:ec:00:0c",
@@ -869,6 +873,7 @@ begin
     gbe_stream_wren => gbe_stream_wren,
     gbe_stream_busy => gbe_stream_busy,
     gbe_stream_strobe => gbe_stream_strobe,
+    gbe_stream_abort => gbe_stream_abort,
     gbe_stream_data => gbe_stream_data,
     stream_requested => stream_requested,
     stream_active_adc => stream_active_adc,
@@ -931,6 +936,7 @@ begin
     gbe_stream_clk => gbe_stream_clka,
     gbe_stream_wren => gbe_stream_wren(0), --fmc_card0_stream_wren, --
     gbe_stream_busy => gbe_stream_busy(0),
+    gbe_stream_abort => gbe_stream_abort(0),
     gbe_stream_strobe => gbe_stream_strobe(0), --fmc_card0_stream_strobe, --
     gbe_stream_dout => gbe_stream_data(0), --fmc_card0_stream_data(0), --
     stream_requested => stream_requested,

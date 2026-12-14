@@ -7,7 +7,7 @@ end entity;
 
 architecture test of buffer_tb is
   subtype word_t is std_logic_vector(31 downto 0);
-  signal clk, wren, publish, rden : std_logic := '0';
+  signal clk, wren, publish, cancel, rden : std_logic := '0';
   signal rst : std_logic := '1';
   signal din : word_t;
   signal dout : std_logic_vector(7 downto 0);
@@ -23,7 +23,7 @@ begin
 
   dut : entity work.gbe_stream_buffer
     port map (
-      rst => rst, clk_a => clk, wen_a => wren, din_a => din, strobe_a => publish,
+      rst => rst, clk_a => clk, wen_a => wren, din_a => din, strobe_a => publish, cancel_a => cancel,
       busy => busy, clk_b => clk, dv_b => valid, dout_b => dout, rden_b => rden,
       strobe_b => done, cksum => open, length => length, free => free, lost => lost
     );
@@ -70,7 +70,7 @@ begin
 
     -- One priming cycle, then one byte per accepted read. Pause after any
     -- byte, including when the next RAM word has already been addressed.
-    procedure receive(id, n : natural; simultaneous : boolean := false) is
+    procedure receive(id, n : natural; simultaneous : boolean := false; abort_partial : boolean := false) is
       variable want : word_t;
     begin
       assert valid = '1' and unsigned(length) = n * 4 report "missing/wrong descriptor" severity failure;
@@ -95,9 +95,12 @@ begin
       assert done = '1' report "missing final byte strobe" severity failure;
       if simultaneous then
         publish <= '1';
+      elsif abort_partial then
+        cancel <= '1';
       end if;
       tick;
       publish <= '0';
+      cancel <= '0';
       tick;
       assert done = '0' severity failure;
     end procedure;
@@ -123,6 +126,40 @@ begin
     receive(5, 1);
     assert free = x"ffff" and valid = '0' severity failure;
     report "PASS malformed/8164-byte rollback and simultaneous credit return";
+
+    reset;
+    send(1, 3);
+    write_words(2, 5);
+    -- Cancel with the previous RAM write pending and another word offered.
+    wren <= '1';
+    cancel <= '1';
+    tick;
+    wren <= '0';
+    tick;  -- no double loss on an idle cancel
+    cancel <= '0';
+    assert unsigned(free) = 65532 and unsigned(lost) = 1 severity failure;
+    send(3, 7);  -- overwrite the canceled payload, including the pending write
+    receive(1, 3);
+    receive(3, 7);
+    assert free = x"ffff" and valid = '0' and unsigned(lost) = 1 severity failure;
+
+    -- A valid completion takes precedence. Cancel an unrelated partial
+    -- packet on the same edge that the consumer retires this descriptor.
+    write_words(4, 5);
+    publish <= '1';
+    cancel <= '1';
+    tick;
+    publish <= '0';
+    tick;
+    cancel <= '0';
+    assert unsigned(free) = 65530 and unsigned(lost) = 1 severity failure;
+    write_words(5, 4);
+    receive(4, 5, abort_partial => true);
+    assert free = x"ffff" and valid = '0' and unsigned(lost) = 2 severity failure;
+    send(6, 6);
+    receive(6, 6);
+    assert free = x"ffff" and valid = '0' and unsigned(lost) = 2 severity failure;
+    report "PASS forced cancel during write, commit, retirement and idle";
 
     reset;
     for id in 1 to 29 loop

@@ -17,11 +17,13 @@ import re
 # Bit 3 atomic UDP packets with descriptor and payload admission guards.
 # Bit 4 short gates, checked 300M-tick limit and full 32-bit peak timestamps.
 # Bit 5 coherent settings, rejection readback and drain-before-close.
+# Bit 6 coordinated peak recovery and cancellation of unpublished packets.
 SUPPORTED = {
     "v29.6": ("1.03", 1, 0x07),
     "v29.7": ("1.03", 1, 0x0f),
     "v29.8": ("1.04", 2, 0x1f),
     "v29.9": ("1.05", 2, 0x3f),
+    "v29.10": ("1.05", 2, 0x7f),
 }
 LEGACY = {
     "v29.4": "495104bc2084940561b9619c0d315014ce5f44f4fc2ae98f953cbd63d1d01818",
