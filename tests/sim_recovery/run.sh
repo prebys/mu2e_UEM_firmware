@@ -3,31 +3,51 @@
 set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 hdl="$here/../../vivado_project/src/hdl"
-ghdl=$(command -v "${GHDL:-ghdl}")
+simulator=${1:-ghdl}
+case $simulator in
+    ghdl) compiler=$(command -v "${GHDL:-ghdl}") ;;
+    nvc)  compiler=$(command -v "${NVC:-nvc}") ;;
+    *) echo "usage: $0 [ghdl|nvc]" >&2; exit 2 ;;
+esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/uem-recovery.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
-"$ghdl" --version
-args=(--std=08 -frelaxed-rules)
-"$ghdl" -a "${args[@]}" --work=unisim "$here/../sim_trigger/clock_model.vhd"
-"$ghdl" -a "${args[@]}" --work=common "$hdl/TextUtil.vhd"
-"$ghdl" -a "${args[@]}" --work=hep337dev "$hdl"/{iobus,fmc228,adc_spi,lmk_spi,hmc_spi}.vhd \
+"$compiler" --version
+analyze() {
+    local lib=$1
+    shift
+    if [[ $simulator == ghdl ]]; then
+        "$compiler" -a --std=08 -frelaxed-rules --work="$lib" "$@"
+    else
+        "$compiler" --std=2008 -L "$work" --work="$lib" -a "$@"
+    fi
+}
+simulate() {
+    if [[ $simulator == ghdl ]]; then
+        "$compiler" -r --std=08 -frelaxed-rules reader_tb "$@" --assert-level=error --ieee-asserts=disable-at-0
+    else
+        "$compiler" --std=2008 -L "$work" --ieee-warnings=off-at-0 -e "$@" reader_tb -r --exit-severity=error reader_tb
+    fi
+}
+analyze unisim "$here/../sim_trigger/clock_model.vhd"
+analyze common "$hdl/TextUtil.vhd"
+analyze hep337dev "$hdl"/{iobus,fmc228,adc_spi,lmk_spi,hmc_spi}.vhd \
     "$here/jesd_model.vhd" "$here/../sim_udp/fifo_models.vhd" \
     "$hdl"/{adc_trigger,sumarea_module,event_module,uem_readout_control,uem_stream_adc,uem_acquisition_settings,uem_raw_readout,lfsr_n,gbe_stream_buffer}.vhd \
     "$hdl"/{peakfinding,peakdata_stream,fmc228_interface}.vhd
-"$ghdl" -a "${args[@]}" "$here/reader_tb.vhd"
+analyze work "$here/reader_tb.vhd"
 
 run() {
     echo "Running $*"
-    if ! "$ghdl" -r "${args[@]}" reader_tb "$@" --assert-level=error --ieee-asserts=disable-at-0 > trial.log 2>&1; then
+    if ! simulate "$@" > trial.log 2>&1; then
         cat trial.log
         exit 1
     fi
     # The ADC sample pipeline fills on the first four edges under reset.
-    if grep -i 'assertion warning' trial.log | grep -Ev '@(2|6|10|14)ns:.*NUMERIC_STD\."<'; then
+    if grep -i 'warning' trial.log | grep -Ev '(@|Warning: )(2|6|10|14)ns([+][0-9]+)?:.*NUMERIC_STD\."<'; then
         exit 1
     fi
-    grep 'PASS ' trial.log
+    grep -o 'PASS .*' trial.log
 }
 
 # Repeat the overlap, missed-done, and quota residue cases across GMII phase.
