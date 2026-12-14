@@ -222,14 +222,21 @@ The parser comments and the PDF describe this word as:
 ### `peak_area_data_2`
 
 - Regex: `........`
-- Meaning: area from pulse beginning to the maximum peak
+- Meaning: signed 32-bit full integral in transport-word units
 - Next: `peak_area_data_3`
 
 ### `peak_area_data_3`
 
 - Regex: `........`
-- Meaning: total pulse area
+- Meaning: signed 32-bit partial integral in transport-word units
 - Next: `peak_area_data_4`
+
+On v29.5 the partial includes the quartet of the selected height, stopping
+at the last included quartet if the height occurs on the release edge.
+Python exposes the signed sums as `area_total` and `area_begin_to_max`,
+also called `full_integral` and `partial_integral`. The corresponding unsigned
+bit patterns are `full_integral_raw` and `partial_integral_raw`. Keep the low
+transport nibble when checking a sum against a RAW1 waveform.
 
 ### `peak_area_data_4`
 

@@ -1,21 +1,17 @@
 import os
-import sys
 from datetime import datetime
 
-from python_analysis.event_utils import iter_event_matches
+from python_analysis.event_utils import EVENT_HEADER, TIMESTAMP_MARKER, iter_event_matches, read_capture_header
 from python_analysis.hex_check_config import config
 
 
 def find_data_file(desired_file_path, to_use_index_increment: int = 0) -> str:
-    if 'ipykernel' in sys.argv[0]:
-        args = sys.argv[3:]
-    else:
-        args = sys.argv
-    if len(args) > 1:
-        desired_file_path = args[1]
-
-    if desired_file_path is None:
-        desired_file_path = ""
+    """Honor an exact absolute capture path, or search by legacy basename."""
+    desired_file_path = os.fspath(desired_file_path) if desired_file_path is not None else ""
+    if os.path.isabs(desired_file_path):
+        if not os.path.isfile(desired_file_path):
+            raise FileNotFoundError(desired_file_path)
+        return desired_file_path
     if desired_file_path.startswith("./"):
         desired_file_path = desired_file_path[2:]
 
@@ -36,28 +32,25 @@ def find_data_file(desired_file_path, to_use_index_increment: int = 0) -> str:
     return input_file_name
 
 
-def read_data_file(dir_name, file_name) -> tuple[bytes, datetime, list[str]]:
-    headers = []
+def read_data_file(dir_name, file_name, *, trim_partial=True) -> tuple[bytes, datetime, list[str]]:
     data_file_path = os.path.join(dir_name, "..", "socketudp", "data", file_name)
-    assert os.path.exists(data_file_path), f"File at {data_file_path} does not exist."
+    if not os.path.isfile(data_file_path):
+        raise FileNotFoundError(data_file_path)
 
     if os.path.getsize(data_file_path) == 0:
         raise ValueError(f"File at {data_file_path} is empty.")
 
     with open(data_file_path, "rb") as file:
-        for line in file:
-            if line.startswith(b"#"):
-                headers.append(line.decode().strip())
-            else:
-                break
-        binary_data = line + file.read()
+        data = file.read()
+        headers, cursor = read_capture_header(data)
+        binary_data = data[cursor:]
         file_creation_date = datetime.fromtimestamp(os.path.getctime(file.name))
 
-    if len(binary_data) % 4 != 0:
+    if trim_partial and len(binary_data) % 4 != 0:
         last_end = 0
         for _, end in iter_event_matches(binary_data):
             last_end = end
-        if 0 < last_end < len(binary_data):
+        if last_end and binary_data.startswith((EVENT_HEADER, TIMESTAMP_MARKER), last_end):
             cut_len = len(binary_data) - last_end
             full_len = len(binary_data)
             binary_data = binary_data[:last_end]

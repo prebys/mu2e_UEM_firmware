@@ -28,13 +28,6 @@ EVENT_LOGGER = logging.getLogger("Event")
 SUBEVENT_LOGGER = logging.getLogger("SubEvent")
 CHANNELDATA_LOGGER = logging.getLogger("ChannelData")
 
-DECODE_PEAK_AREA_LOGGER.setLevel(logging.INFO)
-PARSE_PEAK_AREA_LOGGER.setLevel(logging.INFO)
-EVENT_LOGGER.setLevel(logging.INFO)
-SUBEVENT_LOGGER.setLevel(logging.INFO)
-CHANNELDATA_LOGGER.setLevel(logging.INFO)
-
-
 @contextmanager
 def record_decoder_warnings(log=None):
     """Count decoder warnings on this thread and optionally copy them to a run log."""
@@ -297,10 +290,8 @@ def _decode_peak_height_value_word(hex_word: Union[str, bytes]) -> PeakHeightTup
     # bottom 16 bits are the signed peak height
     peak_height = signed(word & 0x0000FFFF, 16)
 
-    # convert to hex string and pad with zeros
-    word_bytes = peak_height.to_bytes(2, byteorder='little', signed=True) + b"\x00\x00"
-    proper_height = _decode_raw_data_word(mode='s12', hex_in=word_bytes)[0]  # convert to signed 12-bit
-    return PeakHeightTuple(proper_height)
+    # Preserve all 16 bits. The low nibble contributes to the area accumulator.
+    return PeakHeightTuple(peak_height >> 4, peak_height)
 
 
 def _decode_peak_area(hex_word: Union[str, bytes],
@@ -311,9 +302,8 @@ def _decode_peak_area(hex_word: Union[str, bytes],
     | Bits field       | Bits     | Meaning                                                      |
     +------------------+----------+--------------------------------------------------------------+
     | 16-bit x"1111"   | 16 bits  | 16-bit word shows the maximum peak in the pulse.             |
-    |           32 bits           | 32-bit word shows the area value from the beginning of the   |
-    |                  |          | pulse to the maximum peak in the pulse.                      |
-    |           32 bits           | 32-bit word shows the total area value of the pulse.         |
+    |           32 bits           | Signed full sum in transport-word units.                    |
+    |           32 bits           | Signed partial sum through the selected height's quartet.   |
     | 4-bit x"0"       | 28 bits  | 28-bit word shows the time from the trigger to the maximum   |
     |                  |          | peak in the pulse.                                           |
     | 4-bit x"0"       | 28 bits  | 28-bit word shows the time from the trigger to the beginning |
@@ -337,13 +327,8 @@ def _decode_peak_area(hex_word: Union[str, bytes],
             )
 
         return bottom
-    elif peak_type is PeakAreaWord.DATA_2:
-        # examples before conversions: 2c8bf9ff, c089f9ff, b48ef9ff
-        # logger.debug(f"Decoding peak area data 2 from {hex_word.hex() if isinstance(hex_word, bytes) else hex_word}, endian converted to {hex(word)}.")
-        return word
-    elif peak_type is PeakAreaWord.DATA_3:
-        # examples before conversions: b089fdff, b821fdff
-        # logger.debug(f"Decoding peak area data 3 from {hex_word.hex() if isinstance(hex_word, bytes) else hex_word}, endian converted to {hex(word)}.")
+    elif peak_type in (PeakAreaWord.DATA_2, PeakAreaWord.DATA_3):
+        # Retain the bits for round trips. PeakArea exposes both signed sums.
         return word
     elif peak_type in (PeakAreaWord.DATA_4, PeakAreaWord.DATA_5, PeakAreaWord.DATA_6):
         # examples of different peak types before conversions: 
@@ -426,7 +411,7 @@ def _parse_peak_height_channel(channel: "ChannelData", block: bytes) -> list["Pe
 
 
 def _parse_peak_area_channel(channel: "ChannelData", block: bytes) -> list["PeakArea"]:
-    """Strip headers/trailer, convert packets to Events, flatten 5-word peak_area_data."""
+    """Decode the six-word area records, skipping malformed slots with a warning."""
     # cece = peak height end
     # dddd_dddd = peak area header
     # dede_dede = peak area end
@@ -471,7 +456,11 @@ class Event:
 
     Some new event types will also start with 0xff_ff_ff_f1 followed by an 8-byte unix timestamp"""
 
-    def __init__(self, internal_event_number, data_str: bytes, verbosity=logging.INFO):
+    def __init__(self, internal_event_number, data_str: bytes, verbosity=logging.INFO, *, data_format=None):
+        # Untagged historical captures and format 1 have the same peak layout.
+        if data_format not in (None, 1):
+            raise ValueError(f"Unsupported UEM data format {data_format!r}")
+        self.data_format = data_format
         logger = EVENT_LOGGER
         # check for timestamp in beginning of event, first four bytes of data_str will be ffffff11
         logger.debug("")
@@ -543,6 +532,8 @@ class SubEvent(ParentHasEventNumber):
         self.channels: list[ChannelData] = []
         self.parent: Event = event
         self.sub_event_number = _unpack_u32_le(data_str[SUB_EVENT_NUMBER_OFFSET])
+        # The current firmware increments this serial once per UDP subevent.
+        self.packet_serial = _unpack_u32_le(data_str[16:20])
 
         logger.debug(f"Parsing SubEvent for "
                      f"Event #{event.internal_event_number}-{self.sub_event_number}, "
@@ -627,7 +618,7 @@ class ChannelData(ParentHasSubEventNumber):
         self.area_counts = len(self.peak_area_list)
 
         # Total counts
-        if logger.level <= logging.DEBUG:
+        if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
                 f"\n"
                 f"[{self.event_num_string}] [RAW_DATA] length: {self.raw_data_length}.\n"
@@ -666,13 +657,72 @@ class RawData:
 
 @dataclass(slots=True)
 class PeakArea:
+    """Unscaled wire words and signed integrals in 16-bit transport-sample units."""
+
     channel: ChannelData
-    max_peak: int
-    area_begin_to_max: int
-    area_total: int
+    max_peak_raw: int
+    full_integral_raw: int
+    partial_integral_raw: int
     time_trig_to_max: int
     time_trig_to_begin: int
     time_trig_to_end: int
+
+    STATUS_VALID = 0
+    STATUS_ZERO_INTEGRAL = 1
+    STATUS_INVALID_TIMING = 2
+
+    @property
+    def max_peak(self) -> int:
+        """The original packed 16-bit word, retained for legacy consumers."""
+        return self.max_peak_raw
+
+    @property
+    def max_peak_transport(self) -> int:
+        return signed(self.max_peak_raw, 16)
+
+    @property
+    def max_peak_adc(self) -> int:
+        return self.max_peak_transport >> 4
+
+    @property
+    def full_integral(self) -> int:
+        return signed(self.full_integral_raw, 32)
+
+    @property
+    def partial_integral(self) -> int:
+        return signed(self.partial_integral_raw, 32)
+
+    @property
+    def area_total(self) -> int:
+        """Signed full integral from the second wire word."""
+        return self.full_integral
+
+    @property
+    def area_begin_to_max(self) -> int:
+        """Signed partial integral from the third wire word."""
+        return self.partial_integral
+
+    @property
+    def timing_valid(self) -> bool:
+        return self.time_trig_to_begin <= self.time_trig_to_max <= self.time_trig_to_end
+
+    @property
+    def has_integral(self) -> bool:
+        return self.full_integral != 0
+
+    @property
+    def status_code(self) -> int:
+        # Preserve historical zero/stale records even when unusable as charge parents.
+        status = self.STATUS_VALID
+        if not self.has_integral:
+            status |= self.STATUS_ZERO_INTEGRAL
+        if not self.timing_valid:
+            status |= self.STATUS_INVALID_TIMING
+        return status
+
+    @property
+    def is_charge_parent(self) -> bool:
+        return self.status_code == self.STATUS_VALID
 
     @property
     def peak_width(self) -> Optional[int]:
@@ -683,9 +733,8 @@ class PeakArea:
             return None
 
     @property
-    def peak_area(self) -> Optional[int]:
-        """Calculate peak area as total area - area from begin to max."""
-        return self.area_total
+    def peak_area(self) -> int:
+        return self.full_integral
 
     @classmethod
     def from_ints(cls,
@@ -696,16 +745,15 @@ class PeakArea:
                   data4: int,
                   data5: int,
                   data6: int) -> "PeakArea":
-        p = cls(
+        return cls(
             channel=channel,
-            max_peak=data1,
-            area_begin_to_max=data2,
-            area_total=data3,
+            max_peak_raw=data1,
+            full_integral_raw=data2,
+            partial_integral_raw=data3,
             time_trig_to_max=data4,
             time_trig_to_begin=data5,
             time_trig_to_end=data6,
         )
-        return p
 
     def __repr__(self):
         return (f"<PeakArea max_peak={self.max_peak}, "
@@ -722,6 +770,17 @@ class PeakHeight:
     position: int
     time_ns: int
     height: int
+    height_transport: Optional[int] = None
+
+    @property
+    def tick(self) -> int:
+        """Coarse wire tick, before any sample/lane offset."""
+        return self.time_ns // 4
+
+    @property
+    def sample_time_ns(self) -> int:
+        """Nominal lane-resolved wire time at four 1 ns samples per tick."""
+        return self.time_ns + self.position
 
     @property
     def internal_event_number(self) -> int:
@@ -746,7 +805,8 @@ class PeakHeight:
         return cls(channel=channel,
                    position=header_event.position,
                    time_ns=header_event.time_ns,
-                   height=value_event.height)
+                   height=value_event.height,
+                   height_transport=value_event.transport)
 
     def __repr__(self):
         voltage = convert_voltage(self.height, 3, config.integer_mode) if self.height is not None else "N/A"
