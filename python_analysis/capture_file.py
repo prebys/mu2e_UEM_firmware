@@ -121,7 +121,8 @@ def process_identity(pid):
     """Return Linux process start time and boot ID, or None after exit."""
     try:
         fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
+        # A process can exit after stat opens but before the kernel supplies its contents.
         return None
     if fields[0] == "Z":
         return None

@@ -10,7 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from python_analysis.capture_file import CaptureError, CaptureSettings
+from python_analysis.capture_file import CaptureError, CaptureSettings, process_identity
 from python_analysis.event_utils import SUBEVENT_START, TIMESTAMP_MARKER
 from python_analysis.export_hex_check_data import export_hex_check_data, parse_args
 from python_analysis.hex_check import build_hex_check
@@ -55,6 +55,16 @@ def capture(home, headers=HEADER, frame=None):
     path = home / "gate.dat"
     path.write_bytes(("\n".join(headers) + "\n").encode() + (gate() if frame is None else frame))
     return path
+
+
+class ReceiverExit(unittest.TestCase):
+    def test_proc_race(self):
+        for error in (ProcessLookupError, FileNotFoundError):
+            with patch.object(Path, "read_text", side_effect=error):
+                self.assertIsNone(process_identity(123))
+        with patch.object(Path, "read_text", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                process_identity(123)
 
 
 class CaptureContract(unittest.TestCase):
