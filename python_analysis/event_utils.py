@@ -15,6 +15,9 @@ EVENT_END = b"\xfc\xfc\xfc\xfc"
 FULL_EVENT_TRAILER = SUBEVENT_END + EVENT_END
 SUBEVENT_HEADER_LEN = 20
 RAW_WINDOW_MARKER = b"1WAR"  # 0x52415731 in little-endian wire order
+RAW4_MARKER = b"4WAR"  # 0x52415734
+RAW4_MASK = 0x000f
+RAW4_MAX_GROUPS = 128
 RAW_WINDOW_HEADER_LEN = 12
 RAW_WINDOW_TRAILER = b"\xfe\xfe\xfe\xfe"
 RAW_WINDOW_MAX_GROUPS = 512
@@ -41,19 +44,32 @@ def read_capture_header(data) -> tuple[list[str], int]:
 
 
 def raw_window_end(data, start: int) -> int:
-    """Calculate the exclusive end of a RAW1 section starting at `start`."""
+    """Skip all channel blocks by length. Any byte sequence is legal sample data."""
+    raw4 = data[start:start + 4] == RAW4_MARKER
+    name = "RAW4" if raw4 else "RAW1"
     header_end = start + RAW_WINDOW_HEADER_LEN
     if header_end > len(data):
-        raise ValueError("Incomplete RAW1 header")
-    groups = _decode_le_u32(data[start + 4:start + 8]) >> 16
-    if groups > RAW_WINDOW_MAX_GROUPS:
-        raise ValueError(f"RAW1 declares {groups} sample groups, maximum is {RAW_WINDOW_MAX_GROUPS}")
-    return header_end + groups * RAW_WINDOW_GROUP_BYTES + len(RAW_WINDOW_TRAILER)
+        raise ValueError(f"Incomplete {name} header")
+    descriptor = _decode_le_u32(data[start + 4:start + 8])
+    groups = descriptor >> 16
+    limit = RAW4_MAX_GROUPS if raw4 else RAW_WINDOW_MAX_GROUPS
+    if groups > limit:
+        raise ValueError(f"{name} declares {groups} sample groups, maximum is {limit}")
+    if raw4 and (descriptor & 0xffff != RAW4_MASK or _decode_le_u32(data[start + 8:header_end]) > 65535):
+        raise ValueError("Invalid RAW4 channel mask or first tick")
+    trailer = header_end + groups * RAW_WINDOW_GROUP_BYTES * (4 if raw4 else 1)
+    end = trailer + len(RAW_WINDOW_TRAILER)
+    if raw4 and data[trailer:end] != RAW_WINDOW_TRAILER:
+        raise ValueError("RAW4 length or trailer differs from descriptor")
+    return end
 
 
 def _subevent_content_start(data, start: int) -> int:
     raw_start = start + SUBEVENT_HEADER_LEN
-    if data[raw_start:raw_start + len(RAW_WINDOW_MARKER)] == RAW_WINDOW_MARKER:
+    marker = data[raw_start:raw_start + 4]
+    if marker == RAW4_MARKER:
+        return raw_window_end(data, raw_start)
+    if marker == RAW_WINDOW_MARKER:
         try:
             return raw_window_end(data, raw_start)
         except ValueError:
@@ -105,6 +121,52 @@ def peak_layout(data, start: int) -> tuple[int, list[tuple[slice, slice]]] | Non
     return end, channels
 
 
+def has_raw4(data, start: int = 0) -> bool:
+    """Recognize a first RAW4 section even if its event header was lost."""
+    if data[start:start + 4] == TIMESTAMP_MARKER:
+        start += TIMESTAMP_PACKET_LEN
+    if data[start:start + len(SUBEVENT_START)] != SUBEVENT_START:
+        start += len(EVENT_HEADER)
+    raw = start + SUBEVENT_HEADER_LEN
+    return data[raw:raw + 4] == RAW4_MARKER
+
+
+def raw4_subevents(data, start: int) -> list[tuple[int, int]]:
+    """Walk one RAW4 acquisition from its event header without resynchronizing."""
+    if data[start:start + 4] != EVENT_HEADER:
+        raise ValueError("Missing RAW4 event header")
+    cursor = start + len(EVENT_HEADER)
+    spans = []
+    first_serial = _decode_le_u32(data[cursor + 16:cursor + 20])
+    while True:
+        packet = cursor
+        if data[packet:packet + 12] != SUBEVENT_START + b"\x00\xcc\xcc\xfc":
+            raise ValueError("Missing or noncontiguous RAW4 subevent header")
+        number = _decode_le_u32(data[packet + 12:packet + 16])
+        serial = _decode_le_u32(data[packet + 16:packet + 20])
+        if number != len(spans) or number >= 100:
+            raise ValueError("Noncontiguous RAW4 subevent numbers")
+        if serial != ((first_serial + number) & 0xffffffff):
+            raise ValueError("Noncontiguous RAW4 packet serials")
+        cursor += SUBEVENT_HEADER_LEN
+        if number == 0:
+            if data[cursor:cursor + 4] != RAW4_MARKER:
+                raise ValueError("Expected RAW4 in subevent zero")
+            cursor = raw_window_end(data, cursor)
+        layout = peak_layout(data, cursor)
+        if layout is None:
+            raise ValueError("Malformed RAW4 peak framing or subevent trailer")
+        cursor = layout[0]
+        last = data[cursor:cursor + 4] == EVENT_END
+        packet_start = start if number == 0 else packet
+        packet_end = cursor + len(EVENT_END) if last else cursor
+        if packet_end - packet_start > _MAX_UDP_PAYLOAD:
+            raise ValueError("RAW4 subevent exceeds UDP payload limit")
+        spans.append((packet, cursor))
+        if last:
+            return spans
+
+
 def _subevent_spans(data, cursor):
     """Use record widths for current packets. Retain archived layouts for recovery."""
     while True:
@@ -114,6 +176,9 @@ def _subevent_spans(data, cursor):
         content = _subevent_content_start(data, start)
         layout = peak_layout(data, content)
         if layout is None:
+            raw = start + SUBEVENT_HEADER_LEN
+            if data[raw:raw + 4] == RAW4_MARKER:
+                raise ValueError("Malformed RAW4 peak framing or subevent trailer")
             trailer = data.find(SUBEVENT_END, content)
             if trailer == -1:
                 return
@@ -125,6 +190,8 @@ def _subevent_spans(data, cursor):
 
 def find_event_trailer(data, start: int) -> int:
     """Require an event trailer immediately after a complete subevent."""
+    if has_raw4(data, start):
+        return raw4_subevents(data, start)[-1][1] - len(SUBEVENT_END)
     cursor = start + len(EVENT_HEADER)
     for packet, end, _ in _subevent_spans(data, cursor):
         if packet != cursor:
@@ -139,7 +206,7 @@ def find_event_trailer(data, start: int) -> int:
 
 
 def iter_subevent_matches(data, cursor: int = 0) -> Iterator[tuple[int, int]]:
-    """Yield subevent offsets, skipping in-band RAW1 and peak markers."""
+    """Yield subevent offsets, skipping in-band RAW1, RAW4 and peak markers."""
     for start, end, _ in _subevent_spans(data, cursor):
         yield start, end
 
@@ -149,6 +216,13 @@ def iter_event_matches(data, start_offset: int = 0) -> Iterator[tuple[int, int]]
     cursor = start_offset
     data_len = len(data)
     while cursor < data_len:
+        if has_raw4(data, cursor):
+            # Never promote a sample-shaped event header from a damaged RAW4 frame.
+            start = cursor + TIMESTAMP_PACKET_LEN if data[cursor:cursor + 4] == TIMESTAMP_MARKER else cursor
+            end = raw4_subevents(data, start)[-1][1] + len(EVENT_END)
+            yield cursor, end
+            cursor = end
+            continue
         start = data.find(EVENT_HEADER, cursor)
         if start == -1:
             break
@@ -181,6 +255,8 @@ def iter_event_bytes_by_subevent_reset(data, start_offset: int = 0) -> Iterator[
     previous = None
     for start, end in iter_subevent_matches(data, cursor=start_offset):
         subevent = data[start:end]
+        if subevent.startswith(RAW4_MARKER, SUBEVENT_HEADER_LEN):
+            raise ValueError("Cannot synthesize framing for a RAW4 acquisition")
         number = _decode_le_u32(subevent[12:16])
         if previous is not None and number <= previous:
             yield EVENT_HEADER + b"".join(group) + EVENT_END
@@ -228,6 +304,11 @@ def split_logical_events_on_subevent_reset(event_bytes: bytes) -> list[bytes]:
     timestamp_prefix = event_bytes[:TIMESTAMP_PACKET_LEN] if timestamp is not None and event_bytes.startswith(TIMESTAMP_MARKER) else b""
 
     if not payload.startswith(EVENT_HEADER):
+        return [event_bytes]
+
+    if has_raw4(payload):
+        if raw4_subevents(payload, 0)[-1][1] + len(EVENT_END) != len(payload):
+            raise ValueError("Unexpected bytes after RAW4 event trailer")
         return [event_bytes]
 
     sub_events = [payload[start:end] for start, end in iter_subevent_matches(payload, cursor=4)]
@@ -283,9 +364,39 @@ class CaptureFraming:
     splits: int = 0
     unframed_bytes: int = 0
     tail_bytes: Optional[int] = 0
+    raw4: bool = False
+    error: str | None = None
+
+    def _raw4_acquisitions(self, data, offset):
+        """Require full byte coverage and continuous serials, including wraparound."""
+        cursor = offset
+        next_serial = None
+        while cursor < len(data):
+            start = cursor
+            if data[start:start + 4] == TIMESTAMP_MARKER:
+                start += TIMESTAMP_PACKET_LEN
+            try:
+                spans = raw4_subevents(data, start)
+                serial = _decode_le_u32(data[start + 20:start + 24])
+                if next_serial is not None and serial != next_serial:
+                    raise ValueError("Noncontiguous RAW4 acquisition serials")
+            except ValueError as exc:
+                self.error = f"{exc} at byte {cursor}"
+                self.malformed_frames += 1
+                break
+            next_serial = (serial + len(spans)) & 0xffffffff
+            end = spans[-1][1] + len(EVENT_END)
+            self.frames += 1
+            yield data[cursor:end]
+            cursor = end
+        self.tail_bytes = len(data) - cursor
 
     def acquisitions(self, data, offset: int) -> Iterator[bytes]:
         """Yield logical acquisitions and retain framing statistics for the consumed stream."""
+        if self.raw4 or has_raw4(data, offset):
+            self.raw4 = True
+            yield from self._raw4_acquisitions(data, offset)
+            return
         cursor = offset
         for start, end in iter_event_matches(data, offset):
             self.unframed_bytes += start - cursor
@@ -309,6 +420,8 @@ class CaptureFraming:
 
     def warnings(self) -> list[str]:
         warnings = []
+        if self.error:
+            warnings.append(self.error)
         if not self.frames:
             warnings.append("No complete framed acquisitions")
         if self.recovered:

@@ -5,9 +5,8 @@ import os
 import pstats
 from time import perf_counter
 
-from python_analysis.capture_file import CaptureSettings
-from python_analysis.dat_io import read_data_file
-from python_analysis.event_utils import iter_event_bytes, split_logical_events_on_subevent_reset
+from python_analysis.dat_io import read_closed_data_file
+from python_analysis.event_utils import CaptureFraming, has_raw4, iter_event_bytes, split_logical_events_on_subevent_reset
 from python_analysis.hex_check_classes import Event
 
 
@@ -18,11 +17,16 @@ TOP_N = 40
 
 def load_logical_events(file_name: str, limit: int) -> tuple[int | None, list[bytes]]:
     dir_name = os.path.dirname(os.path.realpath(__file__))
-    data, _, headers = read_data_file(dir_name, file_name)
-    settings = CaptureSettings.from_headers(headers)
+    capture = read_closed_data_file(dir_name, file_name)
+    data, settings = capture.payload, capture.settings
+    if settings.raw4 or has_raw4(data):
+        frames = [frame for frame, _, _ in settings.decoded_events(data, 0, CaptureFraming(), stop=limit + 1)]
+        return settings.identity["uem_data_format"], frames
 
     logical_events: list[bytes] = []
     for raw_event in iter_event_bytes(data):
+        if has_raw4(raw_event):
+            raise ValueError("Unexpected RAW4 acquisition without matching capture settings")
         logical_events.extend(split_logical_events_on_subevent_reset(raw_event))
         if len(logical_events) >= limit:
             break

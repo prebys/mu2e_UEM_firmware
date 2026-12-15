@@ -12,7 +12,8 @@ from python_analysis.hex_check_helpers import (endian_conversion, signed, chunk,
                                                ParentHasEventNumber, ParentHasSubEventNumber,
                                                DoubleADCTupleWithCount, DoubleADCTuple, SingleADC,
                                                PeakHeaderTuple, PeakHeightTuple, convert_voltage)
-from python_analysis.event_utils import (RAW_WINDOW_HEADER_LEN, RAW_WINDOW_MARKER, RAW_WINDOW_TRAILER,
+from python_analysis.event_utils import (EVENT_END, RAW4_MARKER, RAW_WINDOW_HEADER_LEN, RAW_WINDOW_MARKER,
+                                         RAW_WINDOW_TRAILER, has_raw4, raw4_subevents,
                                          SUBEVENT_HEADER_LEN, iter_subevent_matches, parse_timestamp_and_strip,
                                          PEAK_SECTION_START, peak_layout, raw_window_end)
 from python_analysis.event_utils import SUBEVENT_END as SUB_EVENT_END, SUBEVENT_START as SUB_EVENT_START
@@ -317,6 +318,8 @@ class Event:
         else:
             logger.debug(f"No timestamp found in event start.")
 
+        if len(data_str) < EVENT_NUMBER_OFFSET.stop:
+            raise ValueError("Incomplete event header")
         self.event_number = _unpack_u32_le(data_str[EVENT_NUMBER_OFFSET])
         self.internal_event_number: int = internal_event_number
 
@@ -327,7 +330,18 @@ class Event:
             logger.info(f"Event {self.event_number}-{self.internal_event_number} has no timestamp.")
 
         # get sub events
-        sub_events = [data_str[start:end] for start, end in iter_subevent_matches(data_str)]
+        self.raw4 = has_raw4(data_str)
+        if self.raw4:
+            if data_format != 2:
+                raise ValueError("RAW4 requires UEM data format 2")
+            spans = raw4_subevents(data_str, 0)
+            if spans[-1][1] + len(EVENT_END) != len(data_str):
+                raise ValueError("Unexpected bytes after RAW4 event trailer")
+        else:
+            spans = iter_subevent_matches(data_str)
+        sub_events = [data_str[start:end] for start, end in spans]
+        if data_format is not None and not sub_events:
+            raise ValueError("No complete subevent in versioned UEM event")
         logger.debug(f"Event {self.event_number}-{self.internal_event_number} has {len(sub_events)} "
                      f"sub-events.")
         self.sub_events = [SubEvent(self, sub_event_hex_str) for sub_event_hex_str in sub_events]
@@ -382,24 +396,33 @@ class SubEvent(ParentHasEventNumber):
                      f"Event #{event.internal_event_number}-{self.sub_event_number}, "
                      f"hex length {len(data_str)}.")
 
-        self.raw_window: Optional[RawWindow] = None
-        payload = None
+        windows = {}
         raw_start = SUBEVENT_HEADER_LEN
-        if data_str.startswith(RAW_WINDOW_MARKER, raw_start):
+        raw4 = data_str.startswith(RAW4_MARKER, raw_start)
+        if raw4 or data_str.startswith(RAW_WINDOW_MARKER, raw_start):
+            if raw4 and (not event.raw4 or self.sub_event_number != 0):
+                raise ValueError("RAW4 requires framed subevent zero")
+            if raw4 and config.integer_mode == "s32":
+                raise ValueError("RAW4 requires s12 or s16 scaling")
             raw_end = raw_window_end(data_str, raw_start)
             descriptor, first_tick = struct.unpack_from("<II", data_str, raw_start + 4)
             sample_end = raw_end - len(RAW_WINDOW_TRAILER)
-            if self.sub_event_number != 0 or descriptor & 0xfffc:
+            if not raw4 and (self.sub_event_number != 0 or descriptor & 0xfffc):
                 raise ValueError("Invalid RAW1 subevent or channel descriptor")
             if (data_str[sample_end:raw_end] != RAW_WINDOW_TRAILER
                     or not data_str.startswith(PEAK_SECTION_START, raw_end)):
-                raise ValueError("RAW1 length or trailer does not match the peak block boundary")
+                name = "RAW4" if raw4 else "RAW1"
+                raise ValueError(f"{name} length or trailer does not match the peak block boundary")
 
-            payload = data_str[raw_start + RAW_WINDOW_HEADER_LEN:sample_end]
-            adc_channel = descriptor & 3
-            self.raw_window = RawWindow(adc_channel, first_tick, struct.unpack(f"<{len(payload) // 2}h", payload))
+            cursor = raw_start + RAW_WINDOW_HEADER_LEN
+            samples = struct.Struct(f"<{(descriptor >> 16) * 4}h")
+            for adc in (range(4) if raw4 else (descriptor & 3,)):
+                windows[adc] = RawWindow(adc, first_tick, samples.unpack_from(data_str, cursor))
+                cursor += samples.size
         else:
             raw_end = raw_start
+        self.raw_windows: tuple[RawWindow, ...] = tuple(windows.values())
+        self.raw_window: Optional[RawWindow] = self.raw_windows[0] if len(windows) == 1 else None
 
         layout = peak_layout(data_str, raw_end)
         if layout is not None and layout[0] == len(data_str):
@@ -418,12 +441,11 @@ class SubEvent(ParentHasEventNumber):
 
         for i in range(4):
             channel_num = 4 - i  # starts with channel 4 and counts down to channel 1
-            raw_payload = payload if self.raw_window and channel_num == self.raw_window.adc_channel + 1 else None
             channel = ChannelData(self,
                                   channel_num,
                                   raw_data_channels[i],
                                   peak_channels[i],
-                                  raw_payload=raw_payload)
+                                  raw_window=windows.get(channel_num - 1))
             self.channels.append(channel)
         self.channels = self.channels[::-1]  # reverse order so channel 1 is first
 
@@ -450,6 +472,7 @@ class ChannelData(ParentHasSubEventNumber):
                  verbosity=logging.INFO,
                  *,
                  raw_payload: Optional[bytes] = None,
+                 raw_window: RawWindow | None = None,
                  ):
         logger = CHANNELDATA_LOGGER
 
@@ -458,10 +481,19 @@ class ChannelData(ParentHasSubEventNumber):
         self.event_num_string = f"{self.internal_event_number}-{self.sub_event_number}-{self.channel_number}"
 
         # RAW DATA
-        if raw_payload is None:
-            self.raw_data_list = _parse_raw_data_channel(self, raw_data_hex_string)
-        else:
+        self.raw_window = raw_window
+        if raw_payload is not None:
             self.raw_data_list = _decode_raw_data_payload(self, raw_payload)
+        elif raw_window is None:
+            self.raw_data_list = _parse_raw_data_channel(self, raw_data_hex_string)
+        elif config.integer_mode in ("s12", "s16"):
+            # The signed transport tuple is already in lane order. Reuse it for both scales.
+            shift = 4 if config.integer_mode == "s12" else 0
+            self.raw_data_list = [RawData(self, sample >> shift) for sample in raw_window.transport_samples]
+        else:
+            # Keep the original RAW1 packed-word diagnostic mode.
+            samples = raw_window.transport_samples
+            self.raw_data_list = _decode_raw_data_payload(self, struct.pack(f"<{len(samples)}h", *samples))
         self.raw_data_length = len(self.raw_data_list)
 
         heights, areas = peak_payloads

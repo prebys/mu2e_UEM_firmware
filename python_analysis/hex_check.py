@@ -6,8 +6,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from python_analysis.capture_file import CaptureSettings, closed_capture
-from python_analysis.dat_io import find_data_file, read_data_file
+from python_analysis.dat_io import find_data_file, read_closed_data_file
 from python_analysis.event_utils import CaptureFraming
 from python_analysis.hex_check_classes import Event, hex_check_state, record_decoder_warnings
 from python_analysis.hex_check_config import config
@@ -22,11 +21,9 @@ class HexCheck:
         self.dir_name = str(Path(__file__).resolve().parent)
         selection = config.desired_file_path if desired_file_path is None else desired_file_path
         self.file_name = find_data_file(selection, to_use_index_increment)
-        source = Path(self.dir_name).parent / "socketudp" / "data" / self.file_name
-        source, self.provenance = closed_capture(source)
-        self.full_hex_data, self.file_creation_date, self.headers = read_data_file(
-            self.dir_name, source, trim_partial=False)
-        self.settings = CaptureSettings.from_headers(self.headers, self.provenance)
+        capture = read_closed_data_file(self.dir_name, self.file_name)
+        self.full_hex_data, self.file_creation_date = capture.payload, capture.created
+        self.headers, self.settings, self.provenance = capture.headers, capture.settings, capture.provenance
         self.date_str = self.file_creation_date.strftime('%Y.%m.%d_%H.%M.%S')
         self.folder_name = f"{self.date_str}_{os.path.basename(self.file_name)}"
         if config.integer_mode != 's12':
@@ -48,11 +45,9 @@ class HexCheck:
         self.framing = CaptureFraming()
         settings_warnings = set()
         with record_decoder_warnings() as decoder_warnings:
-            for index, frame in enumerate(self.framing.acquisitions(self.full_hex_data, 0), 1):
-                if not config.event_range[0] <= index < config.event_range[1]:
-                    continue
-                event = Event(index, frame, data_format=self.settings.identity["uem_data_format"])
-                settings_warnings.update(self.settings.check_event(event))
+            for _, event, warnings in self.settings.decoded_events(
+                    self.full_hex_data, 0, self.framing, first=config.event_range[0], stop=config.event_range[1]):
+                settings_warnings.update(warnings)
                 # Keep empty acquisitions so event identities match verification and ROOT.
                 self.events.append(event)
         self.warnings = self.framing.warnings() + sorted(settings_warnings)
@@ -67,17 +62,19 @@ class HexCheck:
             for sub in event.sub_events[:config.n_subevents]:
                 for channel in sub.channels:
                     key = (event.internal_event_number, sub.sub_event_number, channel.channel_number)
+                    window = channel.raw_window
                     for index, sample in enumerate(channel.raw_data_list):
-                        window = sub.raw_window
                         transport = window.transport_samples[index] if window and config.integer_mode != "s32" else None
-                        raw_rows.append((*key, sample, index, window.first_tick if window else None, transport))
+                        raw_rows.append((*key, sample, index, window.first_tick if window else None, transport,
+                                         index % 4 if transport is not None else None,
+                                         4 * window.first_tick + index if transport is not None else None))
                     for peak in channel.peak_height_list:
                         height_rows.append((event.internal_event_number, channel.channel_number, sub.sub_event_number,
                                             peak.time_ns, peak.height, peak.position, peak.height_transport,
                                             peak.sample_time_ns))
         self.raw_data_dataframe = pd.DataFrame(
             raw_rows, columns=["internal_event_number", "sub_event_number", "channel_number", "data",
-                               "sample_index", "first_tick", "transport"])
+                               "sample_index", "first_tick", "transport", "raw_lane", "sample_time_ns"])
         self.peak_height_dataframe = pd.DataFrame(
             height_rows, columns=["internal_event_number", "channel_number", "sub_event_number", "time_ns",
                                   "height", "position", "height_transport", "sample_time_ns"])

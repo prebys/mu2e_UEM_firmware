@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from python_analysis.event_utils import RAW4_MASK, RAW4_MAX_GROUPS, has_raw4
 from python_analysis.firmware_identity import SUPPORTED
 
 
@@ -15,6 +16,8 @@ class CaptureError(RuntimeError):
 _IDENTITY = {"UEM Firmware": "uem_firmware", "UEM Build ID": "uem_build_id",
              "UEM Data Format": "uem_data_format", "UEM Capabilities": "uem_capabilities"}
 _RAW = ("Raw ADC Enabled", "Raw ADC Channel", "Raw ADC First Tick", "Raw ADC Groups")
+_MASK = "Raw ADC Channel Mask"
+_QUOTAS = ("Peak height event count", "Peak area event count")
 
 
 @dataclass(frozen=True)
@@ -24,14 +27,24 @@ class CaptureSettings:
     identity: dict
     n_subevents: int | None
     raw: dict | None
+    gate_ticks: int | None = None
+    peak_words: tuple[int, int] | None = None
+
+    @property
+    def raw4(self):
+        return self.raw is not None and _MASK in self.raw
 
     @classmethod
     def from_headers(cls, headers, provenance=None):
         provenance = provenance or {}
         fields = {}
-        for line in headers:
-            name, sep, value = line.removeprefix("#").strip().partition(":")
-            if name not in (*_IDENTITY, *_RAW, "Bitfile SHA-256", "Number of subevents"):
+        entries = [line.removeprefix("#").strip().partition(":") for line in headers]
+        names = {*_IDENTITY, *_RAW, _MASK, "Bitfile SHA-256", "Number of subevents"}
+        raw4 = any(name == _MASK for name, _, _ in entries)
+        if raw4:
+            names.update(("Raw Data Length", "Peakfinding Length", *_QUOTAS))
+        for name, sep, value in entries:
+            if name not in names:
                 continue
             if not sep or not value.strip() or name in fields:
                 raise CaptureError(f"Missing or duplicate capture header value for {name}")
@@ -56,6 +69,8 @@ class CaptureSettings:
             expected = SUPPORTED.get(fields["UEM Firmware"])
             if not expected or expected[1:] != (int(fields["UEM Data Format"]), int(fields["UEM Capabilities"], 16)):
                 raise CaptureError("Incompatible UEM firmware, data format or capabilities")
+            if provenance.get("uem_monitor", expected[0]) != expected[0]:
+                raise CaptureError("Capture firmware differs from run metadata for uem_monitor")
             identity.update((key, fields[name]) for name, key in _IDENTITY.items())
             identity["uem_data_format"] = int(fields["UEM Data Format"])
         digest = fields.get("Bitfile SHA-256")
@@ -65,7 +80,7 @@ class CaptureSettings:
             identity["bitfile_sha256"] = digest
         for key in (*_IDENTITY.values(), "bitfile_sha256"):
             if key in provenance and (tagged or key != "bitfile_sha256" or digest is not None):
-                if provenance[key] != identity.get(key):
+                if type(provenance[key]) is not type(identity.get(key)) or provenance[key] != identity.get(key):
                     raise CaptureError(f"Capture header differs from run metadata for {key}")
 
         def integer(name, low, high):
@@ -76,13 +91,57 @@ class CaptureSettings:
 
         count = integer("Number of subevents", 1, 100) if "Number of subevents" in fields else None
         raw = None
-        if any(name in fields for name in _RAW):
-            raw = {name: integer(name, low, high) for name, (low, high) in
-                   zip(_RAW, ((0, 1), (0, 3), (0, 65535), (1, 512)))}
+        gate_ticks = peak_words = None
+        if raw4 or any(name in fields for name in _RAW):
+            limits = ((0, 1), (0, 3), (0, 65535), (1, RAW4_MAX_GROUPS if raw4 else 512))
+            raw = {name: integer(name, low, high) for name, (low, high) in zip(_RAW, limits, strict=True)}
+        if raw4:
+            if identity.get("uem_firmware") != "v29.11":
+                raise CaptureError("RAW4 requires the v29.11 firmware identity and capabilities")
+            raw[_MASK] = integer(_MASK, RAW4_MASK, RAW4_MASK)
+            if raw["Raw ADC Enabled"] != 1 or raw["Raw ADC Channel"] != 0:
+                raise CaptureError("RAW4 requires enabled capture and selector zero")
+            groups = raw["Raw ADC Groups"]
+            if integer("Raw Data Length", 0, RAW4_MAX_GROUPS - 1) != groups - 1:
+                raise CaptureError("Raw Data Length differs from RAW4 groups minus one")
+            if "Peakfinding Length" in fields:
+                gate_ticks = integer("Peakfinding Length", 0, 300_000_000)
+            if any(name in fields for name in _QUOTAS):
+                heights, areas = integer(_QUOTAS[0], 2, 512), integer(_QUOTAS[1], 6, 512)
+                # Header lengths count words. The register limits are last-word indices.
+                if heights % 2 or areas % 6 or 4 * (heights - 1 + areas - 1) + 8 * groups > 1976:
+                    raise CaptureError("Invalid RAW4 peak lengths or packet budget")
+                peak_words = heights, areas
         recorded = provenance.get("raw_adc")
-        if recorded and (not raw or any(raw[name] != recorded.get(name) for name in _RAW)):
-            raise CaptureError("RAW1 header differs from run metadata")
-        return cls(identity, count, raw)
+        if recorded is not None:
+            if not isinstance(recorded, dict) or not raw or (_MASK in recorded) != raw4:
+                raise CaptureError("Raw ADC header differs from run metadata")
+            observed = raw.copy()
+            if raw4 and "Raw Data Length" in recorded:
+                observed["Raw Data Length"] = raw["Raw ADC Groups"] - 1
+            if any(type(recorded.get(name)) is not int or recorded[name] != value
+                   for name, value in observed.items()):
+                raise CaptureError("Raw ADC header differs from run metadata")
+        elif raw4 and "manifest" in provenance:
+            raise CaptureError("Missing RAW4 readback in run metadata")
+        return cls(identity, count, raw, gate_ticks, peak_words)
+
+    def decoded_events(self, data, offset, framing, *, first=1, stop=None):
+        """Check a closed capture before publishing a selection, including skipped RAW4 frames."""
+        from python_analysis.hex_check_classes import Event
+
+        framing.raw4 = self.raw4
+        for index, frame in enumerate(framing.acquisitions(data, offset), 1):
+            selected = index >= first and (stop is None or index < stop)
+            if not selected and not self.raw4 and not has_raw4(frame):
+                continue
+            event = Event(index, frame, data_format=self.identity["uem_data_format"])
+            warnings = self.check_event(event)
+            if selected:
+                yield frame, event, warnings
+        problems = framing.warnings()
+        if framing.raw4 and problems:
+            raise ValueError(". ".join(problems))
 
     def check_event(self, event) -> list[str]:
         """Distinguish a missing window, an empty one and a clipped one."""
@@ -91,6 +150,33 @@ class CaptureSettings:
                 len(event.sub_events) != self.n_subevents
                 or any(sub.sub_event_number != i for i, sub in enumerate(event.sub_events))):
             warnings.append("Subevent count or numbering differs from capture settings")
+        if event.raw4 != self.raw4:
+            raise ValueError("RAW4 section and capture identity or channel mask disagree")
+        if self.raw4:
+            if warnings:
+                raise ValueError(warnings[0])
+            windows = event.sub_events[0].raw_windows
+            if [w.adc_channel for w in windows] != [0, 1, 2, 3]:
+                raise ValueError("Expected ordered RAW4 channels in subevent zero")
+            tick = self.raw["Raw ADC First Tick"]
+            requested = self.raw["Raw ADC Groups"]
+            actual = len(windows[0].transport_samples) // 4
+            if (any(w.first_tick != tick or len(w.transport_samples) != 4 * actual for w in windows)
+                    or event.total_raw_data_counts != [4 * actual] * 4 or actual > requested):
+                raise ValueError("RAW4 first tick or per-channel counts differ from capture settings")
+            if self.gate_ticks is not None:
+                # For a nonzero delay, wrdata stays high on transition and completion.
+                available = max(0, self.gate_ticks + 2 - tick) if self.gate_ticks else 0
+                if actual != min(requested, available):
+                    raise ValueError("RAW4 group count differs from the configured gate")
+            if self.peak_words is not None:
+                heights, areas = self.peak_words
+                if any(ch.height_counts * 2 > heights or ch.area_counts * 6 > areas
+                       for sub in event.sub_events for ch in sub.channels):
+                    raise ValueError("Peak records exceed RAW4 capture quotas")
+            if actual < requested:
+                warnings.append("Clipped RAW4 window" if actual else "Empty RAW4 window")
+            return warnings
         if self.raw is None:
             return warnings
         windows = [sub.raw_window for sub in event.sub_events if sub.raw_window is not None]
@@ -148,7 +234,7 @@ def closed_capture(path):
             raise CaptureError("Stop the managed run before verifying or exporting its capture")
         if matches and record.get("mode") == "live":
             fields = ("capture", "ac_dipole", "notes", "trigger_mask", "bitfile_label", "bitfile_sha256", "raw_adc",
-                      *_IDENTITY.values(), "created_utc", "stream_enable_requested_utc", "started_utc",
+                      *_IDENTITY.values(), "uem_monitor", "created_utc", "stream_enable_requested_utc", "started_utc",
                       "stream_off_verified_utc", "stopped_utc", "close_warning")
             provenance = {field: record[field] for field in fields if record.get(field) is not None}
             provenance["manifest"] = str(record_path)
