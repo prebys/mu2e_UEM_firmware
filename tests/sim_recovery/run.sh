@@ -4,10 +4,14 @@ set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 hdl="$here/../../vivado_project/src/hdl"
 simulator=${1:-ghdl}
+if [[ $# -gt 2 || ( $# -eq 2 && $2 != raw4 ) ]]; then
+    echo "usage: $0 [ghdl|nvc] [raw4]" >&2
+    exit 2
+fi
 case $simulator in
     ghdl) compiler=$(command -v "${GHDL:-ghdl}") ;;
     nvc)  compiler=$(command -v "${NVC:-nvc}") ;;
-    *) echo "usage: $0 [ghdl|nvc]" >&2; exit 2 ;;
+    *) echo "usage: $0 [ghdl|nvc] [raw4]" >&2; exit 2 ;;
 esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/uem-recovery.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
@@ -58,6 +62,16 @@ run() {
     fi
     grep -o 'PASS .*' trial.log
 }
+
+# Interrupt capture and each of the four channel blocks. Check the canceled
+# packet releases its credits and leaves no samples in the next event.
+raw4=(-ginclude_buffer=true -graw4=true -graw_groups=128)
+run "${raw4[@]}" -gscenario=zero -gquota=1
+run "${raw4[@]}" -gscenario=acquiring
+for bank in 0 1 2 3; do
+    run "${raw4[@]}" -gscenario=partial "-greset_bank=$bank"
+done
+if [[ ${2:-} = raw4 ]]; then exit 0; fi
 
 # Repeat the overlap, missed-done, and quota residue cases across GMII phase.
 for phase in 500 1500 2500 3500 4500 5500 6500 7500; do

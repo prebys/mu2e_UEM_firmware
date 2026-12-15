@@ -23,6 +23,11 @@ entity jesd204_adc is
     );
 end entity;
 architecture simulated of jesd204_adc is
+  function pedestal(level : natural) return std_logic_vector is
+    variable sample : std_logic_vector(15 downto 0) := std_logic_vector(to_unsigned(16*level, 16));
+  begin
+    return sample & sample & sample & sample;
+  end function;
   function triangle(idx : natural) return std_logic_vector is
     variable data : std_logic_vector(63 downto 0);
     variable sample, val : integer;
@@ -41,8 +46,10 @@ architecture simulated of jesd204_adc is
     return data;
   end function;
 begin
-  adc_data_a <= x"0020002000200020";
-  adc_data_b <= triangle(to_integer(unsigned(rxp_in)));
+  -- Nonzero RXN tags the pair of banks before a RAW4 recovery reset.
+  adc_data_a <= pedestal(to_integer(unsigned(rxn_in))) when rxn_in /= x"0" else x"0020002000200020";
+  adc_data_b <= pedestal(to_integer(unsigned(rxn_in)) + 1) when rxn_in /= x"0" and rxp_in = x"0"
+                else triangle(to_integer(unsigned(rxp_in)));
   adc_dv <= '1';
   qpll_lock <= '1';
   align_busy <= '0';

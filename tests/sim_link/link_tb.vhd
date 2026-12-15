@@ -11,7 +11,7 @@ use hep337dev.iobus.all;
 use hep337dev.gbe.all;
 
 entity link_tb is
-  generic (phase_ps : natural := 500);
+  generic (phase_ps : natural := 500; raw4_test : boolean := false);
 end entity;
 
 architecture test of link_tb is
@@ -33,7 +33,8 @@ architecture test of link_tb is
   signal ready, stream_clk, requested, active, ack : std_logic;
   signal bus_clk, adc_clk, gmii_clk, spi_clk : std_logic := '0';
   signal fmc0, fmc1, stall, started : std_logic := '0';
-  signal rx : std_logic_vector(7 downto 0) := x"00";
+  signal rx, rxn : std_logic_vector(7 downto 0) := x"00";
+  signal fd : std_logic_vector(3 downto 0) := x"0";
   signal txen, txerr : std_logic;
   signal txd : std_logic_vector(7 downto 0);
   signal writes, strobes, busy, udp_busy, aborted : std_logic_vector(1 downto 0);
@@ -96,8 +97,8 @@ begin
       lmk_sync_dir => open, lmk_clkoe => open, lmk_status_ld => "00",
       hmc_chip_en => open, hmc_ldo => '0', hmc_sck => open, hmc_sdi => open,
       hmc_sdo => '0', hmc_sen => open, adc_cs => open, adc_sck => open, adc_sdi => open,
-      adc_sdo => "00", adc_spi_dir => open, adc_pdwn => open, adc_sync => open, adc_fd => "0000",
-      gte_refclk => adc_clk, sysref => "00", rx_p => rx, rx_n => x"00",
+      adc_sdo => "00", adc_spi_dir => open, adc_pdwn => open, adc_sync => open, adc_fd => fd,
+      gte_refclk => adc_clk, sysref => "10", rx_p => rx, rx_n => rxn,
       gbe_stream_clk => stream_clk, gbe_stream_wren => writes(0), gbe_stream_busy => busy(0) or stall,
       gbe_stream_abort => aborted(0), gbe_stream_strobe => strobes(0), gbe_stream_dout => payload(0), gbe_stream_free => free(0),
       udp_busy => udp_busy, adc_clk => open, adc_valid => open,
@@ -110,21 +111,57 @@ begin
   -- The first scheduled ADC sample is on edge eight after the rising input
   -- (two sync stages, qualifier, decision, reset and valid pipeline).
   samples : process
+    variable code : std_logic_vector(7 downto 0);
+    variable index : std_logic_vector(3 downto 0);
     procedure advance(n : positive) is
     begin
       for i in 1 to n loop wait until falling_edge(adc_clk); end loop;
     end procedure;
   begin
     wait on gates;
-    advance(7 + 18);
-    for pulse in 0 to 4 loop
-      for step in 1 to 4 loop
-        rx(7 downto 4) <= std_logic_vector(to_unsigned(step, 4));
+    if raw4_test then
+      advance(7);
+      for tick in 0 to 127 loop
+        code := std_logic_vector(to_unsigned(128 + tick, 8));
+        rxn <= code(7 downto 4) & code(7 downto 4);
+        rx <= code(3 downto 0) & code(3 downto 0);
         advance(1);
       end loop;
+      rxn <= x"00";
       rx <= x"00";
-      advance(28);
-    end loop;
+      -- Fill both quotas on the long gate. Stagger the four channels
+      -- so the peak timestamps independently identify their source.
+      if gates = 1 then
+        advance(32);
+        for pulse in 0 to 24 loop
+          for ch in 0 to 3 loop
+            for step in 1 to 4 loop
+              index := std_logic_vector(to_unsigned(step, 4));
+              case ch is
+                when 0 => rxn <= x"0" & index;
+                when 1 => rx <= x"0" & index;
+                when 2 => rxn <= index & x"0";
+                when others => rx <= index & x"0";
+              end case;
+              advance(1);
+            end loop;
+            rx <= x"00";
+            rxn <= x"00";
+          end loop;
+          advance(16);
+        end loop;
+      end if;
+    else
+      advance(7 + 18);
+      for pulse in 0 to 4 loop
+        for step in 1 to 4 loop
+          rx(7 downto 4) <= std_logic_vector(to_unsigned(step, 4));
+          advance(1);
+        end loop;
+        rx <= x"00";
+        advance(28);
+      end loop;
+    end if;
   end process;
 
   capture : process (gmii_clk)
@@ -162,6 +199,7 @@ begin
 
   stimulus : process
     variable value : word;
+    variable packets : natural := 0;
 
     procedure transfer(addr, data : word; wr : std_logic) is
     begin
@@ -206,8 +244,7 @@ begin
       if addr = raw then check(addr, x"52410000" or bits(n)); else check(addr, bits(n)); end if;
     end procedure;
 
-    procedure counts(admitted, rejected, complete, finished : natural) is
-      constant n : natural := 5 * finished;
+    procedure counts(admitted, rejected, complete, finished, n : natural) is
     begin
       poke(x"cf00007c", bits(1));
       check(x"cf00007c", bits(5), bits(5));
@@ -256,7 +293,7 @@ begin
         assert value(23 downto 22) = "10" severity failure;
       end loop;
       assert active = '0' and requested = '0' and value(24 downto 22) = "000" and
-             free(0) = x"ffff" and built = gates * 5 and frames = built and txen = '0' and ack = '0'
+             free(0) = x"ffff" and built = packets and frames = built and txen = '0' and ack = '0'
         report "stream reported stopped before all subevents and CRC drained" severity failure;
       check(x"c1000080", x"ffff0000");
     end procedure;
@@ -266,6 +303,103 @@ begin
       wait until falling_edge(adc_clk);
       fmc1 <= '1', '0' after width;
       gates <= gates + 1;
+      packets := packets + 5;
+    end procedure;
+
+    procedure self_trigger(subevents : positive := 1) is
+    begin
+      wait until falling_edge(adc_clk);
+      fd <= x"8", x"0" after 50 ns;
+      gates <= gates + 1;
+      packets := packets + subevents;
+    end procedure;
+
+    procedure disarm is
+    begin
+      poke(raw, zero);
+      check(raw, x"52410019"); -- pending overlays committed mode 0x11
+      settled(zero);
+      check(raw, x"52410000");
+    end procedure;
+
+    procedure exercise_raw4 is
+    begin
+      setting(x"cf00003c", 16#fe#);
+      setting(gate, 25000);
+      setting(x"cf00004c", 0);
+      setting(x"cf000050", 16#fe0c#);
+      setting(x"cf000054", 49);
+      setting(x"cf000058", 149);
+      setting(x"cf0000a0", 0);
+      setting(x"cf000048", 129);
+      poke(raw, bits(16#11#));
+      settled(bits(36));
+      check(raw, x"52410000");
+      poke(status, bits(4));
+      setting(x"cf000048", 128);
+      poke(raw, bits(16#13#)); -- selector bits are illegal with RAW4
+      settled(bits(36));
+      check(raw, x"52410000");
+      poke(status, bits(4));
+      setting(raw, 16#11#);
+      start_stream;
+      fmc0 <= '1', '0' after 50 ns;
+      wait for 100 ns;
+      counts(0, 0, 0, 0, 0);
+      stall <= '1';
+      self_trigger;
+      wait for 1 us;
+      fd <= x"1", x"0" after 50 ns; -- independent busy edge
+      wait until ack = '1';
+      wait for 200 ns;
+      counts(1, 1, 1, 0, 0);
+      poke(raw, zero);
+      check(status, x"00000032");
+      check(raw, x"52410011");
+      assert waits > 0 and built = 0 and frames = 0 severity failure;
+      stop_stream;
+      stall <= '0';
+      drain;
+      counts(1, 1, 1, 1, 1);
+      check(status, x"00000022");
+      poke(status, bits(2));
+      report "PASS FE RAW4 25000 ticks, one packet, 128 groups and 25/25 quotas per ADC";
+
+      -- Three ticks yield five valid quartets. Skip two, retain three
+      -- and send RAW4 only once even though there are two subevents.
+      disarm;
+      setting(x"cf0000a0", 2);
+      setting(gate, 3);
+      setting(x"cf00004c", 1);
+      setting(raw, 16#11#);
+      start_stream;
+      self_trigger(2);
+      wait until ack = '1';
+      stop_stream;
+      drain;
+      counts(2, 1, 2, 2, 3);
+      setting(gate, 0);
+      setting(x"cf00004c", 0);
+      start_stream;
+      self_trigger;
+      wait until ack = '1';
+      stop_stream;
+      drain;
+      counts(3, 1, 3, 3, 4);
+      report "PASS FE RAW4 clipped and empty gates, subevent zero only";
+
+      disarm;
+      setting(gate, 1);
+      setting(x"cf0000a0", 0);
+      setting(raw, 5); -- switch back to RAW1 on ADC2
+      start_stream;
+      self_trigger;
+      wait until ack = '1';
+      stop_stream;
+      drain;
+      counts(4, 1, 4, 4, 5);
+      setting(raw, 0);
+      report "PASS FE RAW1 restart after RAW4";
     end procedure;
   begin
     poke(x"c1000000", x"40000000");
@@ -277,10 +411,17 @@ begin
     wait for 200 ns;
     started <= '1';
     check(x"cf0000a8", x"55454d31");
+    check(x"cf0000ac", x"001d000b");
     check(x"cf0000b0", bits(1234));
     check(x"cf0000b4", bits(2));
-    check(x"cf0000b8", bits(127));
+    check(x"cf0000b8", bits(255));
     check(status, zero);
+    if raw4_test then
+      exercise_raw4;
+      report "FRAMES " & natural'image(frames) & " LOST 0 MIN_FREE " & natural'image(min_free) &
+             " WAIT_CLOCKS " & natural'image(waits) & " TAIL_BYTES " & natural'image(tails);
+      std.env.finish;
+    end if;
     setting(x"cf000078", 1);
     setting(x"cf00003c", 127);
     setting(gate, 25000);
@@ -305,7 +446,7 @@ begin
     wait for 150 ns;
     stop_stream;
     drain;
-    counts(0, 0, 0, 0);
+    counts(0, 0, 0, 0, 0);
 
     -- The write is issued before busy has crossed back to the bus. The
     -- simultaneous gate wins and the ADC itself must reject the write.
@@ -317,7 +458,7 @@ begin
     check(gate, bits(25000));
     fmc1 <= '1', '0' after 500 ns;
     wait for 600 ns;
-    counts(1, 1, 0, 0);
+    counts(1, 1, 0, 0, 0);
     stop_stream;
     fmc1 <= '1', '0' after 50 ns;
     poke(x"cf00004c", zero);
@@ -328,7 +469,7 @@ begin
     assert active = '1' and requested = '0' and built = 0 severity failure;
     check(csr, stopping, stream_mask);
     drain;
-    counts(1, 1, 1, 1);
+    counts(1, 1, 1, 1, 5);
     check(status, x"00000022");
     check(x"cf00004c", bits(4));
     check(raw, x"52410007");
@@ -348,7 +489,7 @@ begin
     wait until ack = '1';
     fmc1 <= '1', '0' after 50 ns;
     wait for 100 ns;
-    counts(2, 2, 2, 1);
+    counts(2, 2, 2, 1, 5);
     check(status, bits(16));
     poke(x"cf000054", bits(99));
     poke(x"cf000058", bits(299));
@@ -365,7 +506,7 @@ begin
     check(status, x"00000022");
     poke(status, bits(2));
     poke(csr, zero);
-    counts(2, 2, 2, 2);
+    counts(2, 2, 2, 2, 10);
     report "PASS stalled header, busy rejection, pending stop and rejected restart";
 
     -- Fifty heights and areas, with 192 RAW1 groups, fits exactly at
@@ -390,7 +531,7 @@ begin
     wait until built = 16;
     stop_stream;
     drain;
-    counts(4, 2, 4, 4);
+    counts(4, 2, 4, 4, 20);
     check(status, zero);
     assert frames = 20 and tails >= 16 severity failure;
     report "PASS idle retry, new gate during GMII drain and stop between subevents";

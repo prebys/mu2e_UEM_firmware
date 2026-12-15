@@ -16,6 +16,8 @@ entity reader_tb is
     quota : positive := 2;
     nsub : positive := 1;
     raw_groups : natural := 0;
+    raw4 : boolean := false;
+    reset_bank : natural range 0 to 3 := 0;
     retained : natural := 0;
     include_buffer : boolean := false
   );
@@ -33,13 +35,22 @@ architecture test of reader_tb is
   signal injected : boolean := false;
   signal abort_packet, fmt_wr, available, hold, buffer_rst : std_logic := '0';
   signal data : word;
-  signal rx_p : std_logic_vector(7 downto 0) := x"00";
+  signal rx_p, rx_n : std_logic_vector(7 downto 0) := x"00";
   signal pkt_length, free, lost : std_logic_vector(15 downto 0);
 
   function bits(n : natural) return word is
   begin
     return std_logic_vector(to_unsigned(n, 32));
   end function;
+
+  function choose(single, four : natural) return natural is
+  begin
+    if raw4 then return four; else return single; end if;
+  end function;
+  constant raw_mode : word := bits(choose(7, 16#11#));
+  constant raw_stride : positive := choose(2, 8);
+  type tags_t is array (0 to 3) of word;
+  constant tags : tags_t := (x"00500050", x"00600060", x"00700070", x"00800080");
 begin
   adc_clk <= not adc_clk after 2 ns;
   process
@@ -64,7 +75,7 @@ begin
       hmc_sdo => '0', hmc_sen => open,
       adc_cs => open, adc_sck => open, adc_sdi => open, adc_sdo => "00",
       adc_spi_dir => open, adc_pdwn => open, adc_sync => open, adc_fd => fd,
-      gte_refclk => adc_clk, sysref => "00", rx_p => rx_p, rx_n => x"00",
+      gte_refclk => adc_clk, sysref => "00", rx_p => rx_p, rx_n => rx_n,
       stream_requested => '1', stream_active_adc => open,
       gbe_stream_clk => eth_clk, gbe_stream_wren => fmt_wr, gbe_stream_busy => hold,
       gbe_stream_strobe => strobe, gbe_stream_abort => abort_packet,
@@ -107,6 +118,10 @@ begin
       if abort_packet = '1' then
         assert strobe = '0' and fmt_wr = '0' report "abort and formatter outputs overlap" severity failure;
         aborts <= aborts + 1;
+        if raw4 and scenario = "partial" then
+          assert words > 9 + reset_bank*2*captured and words < 9 + (reset_bank+1)*2*captured
+            report "reset missed intended ADC block" severity failure;
+        end if;
         if words /= 0 then
           discarded <= discarded + 1;
         end if;
@@ -121,12 +136,18 @@ begin
         end if;
         if raw_groups > 0 and subevent = 0 then
           case words is
-            when 6 => assert data = x"52415731" report "missing RAW1" severity failure;
+            when 6 =>
+              assert data = bits(choose(16#52415731#, 16#52415734#)) report "wrong raw marker" severity failure;
             when 7 =>
-              assert data = bits(65536*captured + 3) report "wrong RAW1 capture length" severity failure;
+              assert data = bits(65536*captured + choose(3, 15)) report "wrong raw descriptor" severity failure;
+            when 8 => assert data = bits(0) report "wrong first tick" severity failure;
             when others =>
-              if not injected and words >= 9 and words < 9 + 2*captured then
-                assert data = x"00200020" report "old RAW1 samples" severity failure;
+              if not injected and words >= 9 and words < 9 + raw_stride*captured then
+                assert data = x"00200020" report "old raw samples after recovery" severity failure;
+              elsif words = 9 + raw_stride*captured then
+                assert data = x"fefefefe" report "wrong raw trailer" severity failure;
+              elsif words = 10 + raw_stride*captured then
+                assert data = x"efefefef" report "wrong peak boundary" severity failure;
               end if;
           end case;
         end if;
@@ -146,7 +167,7 @@ begin
             expected := expected + 8;
           end if;
           if raw_groups > 0 then
-            expected := expected + 4 + 2*captured;
+            expected := expected + 4 + raw_stride*captured;
           end if;
         end if;
         if subevent = nsub-1 then
@@ -216,6 +237,7 @@ begin
     procedure csr_reset is
     begin
       poke(x"cf000038", x"80000001");
+      rx_n <= x"00";
       wait for 4 us;
       poke(x"cf000038", x"00000001");
     end procedure;
@@ -240,10 +262,11 @@ begin
     if raw_groups > 0 then
       poke(x"cf000048", bits(raw_groups));
       poke(x"cf0000a0", bits(0));
-      poke(x"cf00009c", bits(7));
+      poke(x"cf00009c", raw_mode);
       wait for 150 ns;
-      peek(x"cf00009c", x"52410007");
+      peek(x"cf00009c", x"52410000" or raw_mode);
     end if;
+    if raw4 and (scenario = "acquiring" or scenario = "partial") then rx_n <= x"75"; end if;
     poke(x"cf000038", x"00000001");
     wait for 100 ns;
     fire;
@@ -285,6 +308,10 @@ begin
       elsif scenario = "partial" or scenario = "committed" then
         wait until fmt_wr = '1' and data = x"ffffffff" for timeout;
         assert fmt_wr = '1' and data = x"ffffffff" report "readout never started" severity failure;
+        if raw4 and scenario = "partial" then
+          wait until fmt_wr = '1' and data = tags(reset_bank) for timeout;
+          assert fmt_wr = '1' and data = tags(reset_bank) report "missing ADC tag" severity failure;
+        end if;
         wait for reset_offset * 8 ns;
         if scenario = "partial" then
           expected_discards := 1;

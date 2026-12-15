@@ -50,16 +50,17 @@ architecture test of settings_tb is
             widen(p.raw_mode), widen(p.first_tick));
   end function;
 
-  function packet_fits(height_last, area_last : natural; raw_groups : natural := 0)
+  function packet_fits(height_last, area_last : natural; raw_groups : natural := 0;
+                       channels : positive := 1)
     return boolean is
     -- A single subevent includes both event markers, 40 fixed formatter
-    -- words and both quotas on four channels. RAW1 adds four framing words.
-    -- The existing budget keeps 14 spare words, 10 if RAW1 is present.
+    -- words and both quotas on four channels. Either raw mode adds four
+    -- framing words. The budget keeps 14 spare words, 10 with raw enabled.
     variable payload : natural := 42 + 4*((height_last + 1) + (area_last + 1));
     variable spare : natural := 14;
   begin
     if raw_groups > 0 then
-      payload := payload + 4 + 2*raw_groups;
+      payload := payload + 4 + 2*channels*raw_groups;
       spare := 10;
     end if;
     return 4*(payload + spare) <= 8160;
@@ -330,6 +331,16 @@ begin
       end loop;
       assert wins > 0 and losses > 0 report "missing gate/RAW1 coverage" severity failure;
       report "gate/RAW1 applied=" & integer'image(wins) & " rejected=" & integer'image(losses);
+
+      write_ok(raw_mode, bits(0));
+      write_ok(groups, bits(48));
+      wins := 0;
+      losses := 0;
+      for i in 0 to 47 loop
+        race(raw_mode, 16#11#, i * 1 ns, wins, losses);
+      end loop;
+      assert wins > 0 and losses > 0 report "missing RAW4 arbitration coverage" severity failure;
+      report "RAW4 applied=" & integer'image(wins) & " rejected=" & integer'image(losses);
     end procedure;
 
     procedure exercise_limits is
@@ -406,9 +417,48 @@ begin
       expect_reject(areas, bits(5));
       write_ok(raw_mode, bits(0));
       write_ok(first_tick, bits(0));
+
+      -- At 50/50 the limiting factor is payload size (48 groups per
+      -- channel). At 25/25 the bank itself limits RAW4 to 128 groups.
+      for i in 1 to 128 loop
+        write_ok(groups, bits(i));
+        if packet_fits(99, 299, i, 4) then
+          write_ok(raw_mode, bits(16#11#));
+          write_ok(raw_mode, bits(0));
+        else
+          expect_reject(raw_mode, bits(16#11#));
+        end if;
+      end loop;
       write_ok(heights, bits(49));
       write_ok(areas, bits(149));
+      for i in 0 to 31 loop
+        if i <= 7 or i = 16#11# then
+          write_ok(raw_mode, bits(i));
+        else
+          expect_reject(raw_mode, bits(i));
+        end if;
+      end loop;
+      expect_reject(raw_mode, x"80000011");
+      expect_reject(raw_mode, x"00000031");
+      expect_reject(groups, bits(127));
+      expect_reject(first_tick, bits(1));
+      expect_reject(heights, bits(1));
+      expect_reject(areas, bits(5));
+      write_ok(raw_mode, bits(0));
+      -- With 128 groups and 25 areas, 45 heights fills the word budget
+      -- exactly. A single additional height per channel must not fit.
+      write_ok(heights, bits(89));
+      write_ok(raw_mode, bits(16#11#));
+      write_ok(raw_mode, bits(0));
+      write_ok(heights, bits(91));
+      expect_reject(raw_mode, bits(16#11#));
+      write_ok(heights, bits(49));
+      write_ok(groups, bits(129));
+      expect_reject(raw_mode, bits(16#11#));
       write_ok(groups, bits(512));
+      expect_reject(raw_mode, bits(16#11#));
+      write_ok(raw_mode, bits(1));
+      expect_reject(raw_mode, bits(16#11#)); -- preserve armed 512-group RAW1
       write_ok(raw_mode, bits(1));
       clear;
       poke(x"007c", x"ffffffff");

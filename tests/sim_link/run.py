@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Check real FMC to GBE delivery, settings arbitration and end-of-event stop."""
+"""Check FMC to GBE delivery, settings arbitration and end-of-event stop.
+
+Each phase checks external and FE triggers. The raw4-<phase>/raw4.bin
+fixture contains the first FE gate's verified UDP payload without headers.
+"""
 import argparse
 import hashlib
 import json
@@ -47,7 +51,27 @@ def compile_design(out, simulator):
     analyze_lib("hep337dev", [*(HDL / (u + ".vhd") for u in units),
                              HERE / "jesd_model.vhd", models, *readers, HDL / "fmc228_interface.vhd"])
     command([*analyze, HERE / "link_tb.vhd"], "bench.log")
-    return lambda phase: [*simulate, f"-gphase_ps={phase}", *run]
+    return lambda phase, raw4=False: [*simulate, f"-gphase_ps={phase}",
+                                      f"-graw4_test={str(raw4).lower()}", *run]
+
+
+def packet(number, sub, nsub, raw, channels):
+    words = [] if sub else [0xffffffff]
+    words.extend([0xffffff00, 0xf1f2f3f4, 0xfccccc00, sub, number])
+    words.extend(raw)
+    words.append(0xefefefef)
+    for ch in reversed(range(4)):
+        words.extend([0xee00eeee | ch << 16, 0xaaaaaaaa, 0xcccccccc])
+        for height, _ in channels[ch]:
+            words.extend(height)
+        words.extend([0xcececece, 0xdddddddd])
+        for _, area in channels[ch]:
+            words.extend(area)
+        words.extend([0xdededede, 0xbbbbbbbb, 0xecececec])
+    words.extend([0xedededed, 0xfcfcfc00])
+    if sub == nsub - 1:
+        words.append(0xfcfcfcfc)
+    return struct.pack(f"<{len(words)}I", *words)
 
 
 def expected():
@@ -66,48 +90,72 @@ def expected():
     for quota, groups, first in [(1, 192, 0), (2, 0, 0), (50, 192, 8), (50, 192, 8)]:
         for sub in range(5):
             number += 1
-            words = [] if sub else [0xffffffff]
-            words.extend([0xffffff00, 0xf1f2f3f4, 0xfccccc00, sub, number])
+            raw = []
             if groups and sub == 0:
-                words.extend([0x52415731, groups << 16 | 3, first])
+                raw.extend([0x52415731, groups << 16 | 3, first])
                 for quartet in waveform[first:first + groups]:
-                    words.extend(struct.unpack("<2I", struct.pack("<4h", *quartet)))
-                words.append(0xfefefefe)
-            words.append(0xefefefef)
-            for ch in reversed(range(4)):
-                peaks = records[sub * quota:(sub + 1) * quota] if ch == 3 else []
-                words.extend([0xee00eeee | ch << 16, 0xaaaaaaaa, 0xcccccccc])
-                for height, _ in peaks:
-                    words.extend(height)
-                words.extend([0xcececece, 0xdddddddd])
-                for _, area in peaks:
-                    words.extend(area)
-                words.extend([0xdededede, 0xbbbbbbbb, 0xecececec])
-            words.extend([0xedededed, 0xfcfcfc00])
-            if sub == 4:
-                words.append(0xfcfcfcfc)
-            yield struct.pack(f"<{len(words)}I", *words)
+                    raw.extend(struct.unpack("<2I", struct.pack("<4h", *quartet)))
+                raw.append(0xfefefefe)
+            peaks = records[sub * quota:(sub + 1) * quota]
+            yield packet(number, sub, 5, raw, [[], [], [], peaks])
 
 
-def run_phase(out, phase, simulate):
-    work = out / f"phase-{phase}"
+def expected_fe():
+    def window(first, count, single=None):
+        if single is None:
+            raw = [0x52415734, count << 16 | 15, first]
+            channels = range(4)
+        else:
+            raw = [0x52415731, count << 16 | single, first]
+            channels = [single]
+        for ch in channels:
+            for tick in range(first, first + count):
+                base = 256 * ((tick * (1, 3, 5, 7)[ch]) % 128) + 64 * ch - 384
+                samples = struct.pack("<4h", base, base + 16, base + 32, base + 48)
+                raw.extend(struct.unpack("<2I", samples))
+        return [*raw, 0xfefefefe]
+
+    # After the 128 ramp ticks and 32 idle ticks, the four ADCs receive
+    # identical pulses spaced four ticks apart, repeated every 32 ticks.
+    pulse = [row[3] for row in adc_groups()[18:22]]
+    full = sum(pulse[2])
+    peaks = [[] for _ in range(4)]
+    for ch in range(4):
+        for i in range(25):
+            tick = 160 + 4 * ch + 32 * i + 5
+            peaks[ch].append(record(3, pulse[3][3], full, full, tick, tick - 1, tick))
+    empty = [()] * 4
+    yield packet(1, 0, 1, window(0, 128), peaks)
+    yield packet(2, 0, 2, window(2, 3), empty)
+    yield packet(3, 1, 2, [], empty)
+    yield packet(4, 0, 1, window(2, 0), empty)
+    yield packet(5, 0, 1, window(0, 3, single=2), empty)
+
+
+def run_phase(out, phase, simulate, raw4=False):
+    work = out / (f"raw4-{phase}" if raw4 else f"phase-{phase}")
     work.mkdir()
     os.chdir(work)
-    print("GMII phase", phase, "ps", flush=True)
-    text = command(simulate(phase), "sim.log")
+    print(work.name, "GMII phase", phase, "ps", flush=True)
+    text = command(simulate(phase, raw4), "sim.log")
     assert text.count("PASS ") == 3
     # The first four unfilled sample comparisons precede the first reset.
     check_warnings("\n".join(
         line for line in text.splitlines()
         if not ('NUMERIC_STD."<="' in line and re.search(r"(?:@| )(?:2|6|10|14)ns[+:]", line))
     ))
-    check_frames(list(expected()), 0, text)
+    check_frames(list(expected_fe() if raw4 else expected()), 0, text)
     wire = Path("wire.hex").read_text()
-    for row in wire.splitlines():
+    rows = wire.splitlines()
+    for row in rows:
         frame = bytes.fromhex(row)
         assert frame[8:20].hex() == "00133a07f441008055ec000c"
         assert frame[34:46].hex() == "c0a828f5c0a828fa27112712"
-    return dict(phase_ps=phase, frames=len(wire.splitlines()), wire_sha256=hashlib.sha256(wire.encode()).hexdigest())
+    if raw4:
+        # Keep one verified little-endian UDP payload for downstream decoders.
+        Path("raw4.bin").write_bytes(bytes.fromhex(rows[0])[50:-4])
+    return dict(phase_ps=phase, raw4=raw4, frames=len(rows),
+                wire_sha256=hashlib.sha256(wire.encode()).hexdigest())
 
 
 def main():
@@ -115,6 +163,8 @@ def main():
         raise RuntimeError("Run without Python assertion optimization")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--simulator", choices=["ghdl", "nvc"], default="ghdl")
+    parser.add_argument("--phase-ps", type=int, choices=range(500, 8000, 1000),
+                        help="run just one GMII phase in both trigger modes")
     parser.add_argument("out", nargs="?", type=Path, help="new directory for source adapters, logs and wire captures")
     args = parser.parse_args()
     out = args.out.resolve() if args.out else Path(tempfile.mkdtemp(prefix="uem-link-"))
@@ -123,10 +173,14 @@ def main():
     print("Link simulation output in", out, flush=True)
     os.chdir(out)
     simulate = compile_design(out, args.simulator)
-    runs = [run_phase(out, phase, simulate) for phase in range(500, 8000, 1000)]
-    assert len({row["wire_sha256"] for row in runs}) == 1
+    phases = [args.phase_ps] if args.phase_ps else range(500, 8000, 1000)
+    runs = []
+    for raw4 in (False, True):
+        mode_runs = [run_phase(out, phase, simulate, raw4) for phase in phases]
+        assert len({row["wire_sha256"] for row in mode_runs}) == 1
+        runs.extend(mode_runs)
     (out / "results.json").write_text(json.dumps(runs, indent=2) + "\n")
-    print("PASS IO bus, FMC trigger and configuration, ADC3 peaks, RAW1, GMII and stop")
+    print("PASS IO bus, external and FE triggers, four-channel peaks, RAW1, RAW4, GMII and stop")
 
 
 if __name__ == "__main__":

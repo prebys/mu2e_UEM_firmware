@@ -21,7 +21,7 @@ architecture test of raw_readout_tb is
   signal recognized, admitted, rejected : unsigned(31 downto 0);
   signal gate_busy, gate_reset, readout_reset, readout_request, event_finished : std_logic;
   signal adc_tick, manual_tick : natural := 0;
-  signal config_write : std_logic := '0';
+  signal config_write, raw4 : std_logic := '0';
   signal config_in : std_logic_vector(46 downto 0) := (others => '0');
   signal config_status : std_logic_vector(3 downto 0);
   signal raw_enabled, raw_request, raw_valid, raw_done, raw_busy : std_logic;
@@ -35,8 +35,8 @@ architecture test of raw_readout_tb is
   signal output_write, output_strobe : std_logic;
   signal output_word : word_t;
   signal writes, packets : natural := 0;
-  signal sent : word_array_t(0 to 12000);
-  signal packet_ends : count_array_t(0 to 95);
+  signal sent : word_array_t(0 to 16383);
+  signal packet_ends : count_array_t(0 to 127);
 
   function adc_samples(channel, tick : natural) return std_logic_vector is
     variable samples : std_logic_vector(63 downto 0);
@@ -58,7 +58,7 @@ begin
   process
   begin
     wait for 250 us;
-    assert false report "RAW1 formatter did not finish all gates" severity failure;
+    assert false report "raw formatter did not finish all gates" severity failure;
   end process;
 
   process
@@ -112,7 +112,7 @@ begin
       channel2 => adc_samples(2, adc_tick), channel3 => adc_samples(3, adc_tick),
       readout_reset => readout_reset, request => raw_request, ready => not raw_busy,
       enabled => raw_enabled, height_quota => height_quota, area_quota => area_quota,
-      valid => raw_valid, done => raw_done, data => raw_word
+      valid => raw_valid, done => raw_done, data => raw_word, raw4 => raw4
     );
 
   formatter : entity work.event_module
@@ -155,7 +155,8 @@ begin
   process
     variable expected_word, expected_packet : natural := 0;
 
-    procedure configure(enable : std_logic; channel, first_tick, groups, height, area : natural) is
+    procedure configure(enable : std_logic; channel, first_tick, groups, height, area : natural;
+                        four : boolean := false) is
     begin
       wait until falling_edge(bus_clk);
       config_in <= enable & std_logic_vector(to_unsigned(channel, 2)) &
@@ -164,8 +165,10 @@ begin
                    std_logic_vector(to_unsigned(height, 9)) &
                    std_logic_vector(to_unsigned(area, 9));
       config_write <= '1';
+      raw4 <= '1' when four else '0';
       wait until falling_edge(bus_clk);
       config_write <= '0';
+      raw4 <= '0'; -- only valid with the posted bus write
       assert config_status(3) = '1' report "configuration never became pending" severity failure;
       wait until config_status(3) = '0' for 1 us;
       assert config_status = ('0' & std_logic_vector(to_unsigned(channel, 2)) & enable)
@@ -207,8 +210,10 @@ begin
       expected_word := expected_word + 1;
     end procedure;
 
-    procedure check_event(enable : boolean; channel, first_tick, groups, height, area : natural) is
+    procedure check_event(enable : boolean; channel, first_tick, groups, height, area : natural;
+                          four : boolean := false) is
       variable quartet : std_logic_vector(63 downto 0);
+      variable last_channel : natural := channel;
     begin
       wait until gate_busy = '0' for 40 us;
       assert gate_busy = '0' report "event did not release the gate" severity failure;
@@ -227,13 +232,22 @@ begin
         expect(u32(subevent));
         expect(u32(expected_packet + 1));
         if enable and subevent = 0 then
-          expect(x"52415731");
-          expect(u32(groups * 65536 + channel));
+          if four then
+            assert channel = 0 severity failure;
+            last_channel := 3;
+            expect(x"52415734");
+            expect(u32(groups * 65536 + 15));
+          else
+            expect(x"52415731");
+            expect(u32(groups * 65536 + channel));
+          end if;
           expect(u32(first_tick));
-          for index in 0 to groups - 1 loop
-            quartet := adc_samples(channel, first_tick + index);
-            expect(quartet(31 downto 0));
-            expect(quartet(63 downto 32));
+          for ch in channel to last_channel loop
+            for index in 0 to groups - 1 loop
+              quartet := adc_samples(ch, first_tick + index);
+              expect(quartet(31 downto 0));
+              expect(quartet(63 downto 32));
+            end loop;
           end loop;
           expect(x"fefefefe");
         end if;
@@ -266,16 +280,18 @@ begin
     end procedure;
 
     variable total : natural := 0;
-    procedure check_timed_gate(d, first_tick, limit : natural) is
+    procedure check_timed_gate(d, first_tick, limit : natural; four : boolean := false) is
       variable expected_groups : natural := 0;
+      variable ch : natural := 3;
     begin
-      -- RAW1 uses wrdata, not the legacy wrdata_raw indication. The existing
+      -- Both modes use wrdata, not the legacy wrdata_raw indication. The
       -- two-stage timer holds wrdata across the transition and completion
       -- clocks. That yields d+2 valid quartets for d>0 and none for d=0.
       if d > 0 and first_tick < d + 2 then
         expected_groups := minimum(limit, d + 2 - first_tick);
       end if;
-      configure('1', 3, first_tick, limit, 19, 59);
+      if four then ch := 0; end if;
+      configure('1', ch, first_tick, limit, 19, 59, four);
       assert gate_busy = '0' severity failure;
       delay <= u32(d);
       wait until falling_edge(adc_clk);
@@ -287,7 +303,7 @@ begin
       assert gate_busy = '1' and recognized = total and admitted = total and
              rejected = 0 and completed = u32(total)
         report "gate did not complete for delay " & natural'image(d) severity failure;
-      check_event(true, 3, first_tick, expected_groups, 19, 59);
+      check_event(true, ch, first_tick, expected_groups, 19, 59, four);
     end procedure;
 
     variable stalled_sample : std_logic_vector(63 downto 0);
@@ -307,6 +323,15 @@ begin
       check_timed_gate(0, 0, 512);
       check_timed_gate(1, 0, 512);
       report "PASS RAW1 timer " & natural'image(total) & " gates at phase " & natural'image(phase_ps);
+      check_timed_gate(0, 0, 128, true);
+      check_timed_gate(1, 0, 128, true);
+      check_timed_gate(1, 2, 128, true);
+      check_timed_gate(1, 3, 128, true);
+      check_timed_gate(3, 65535, 1, true);
+      check_timed_gate(125, 0, 128, true);
+      check_timed_gate(126, 0, 128, true);
+      check_timed_gate(127, 0, 128, true);
+      report "PASS RAW4 timer, zero, one and 127..128 groups at phase " & natural'image(phase_ps);
       finish;
     end if;
 
@@ -357,6 +382,32 @@ begin
     check_event(true, 0, 0, 512, 19, 59);
 
     report "RAW1 formatter, gate latching, stalls, clipping, zero and 512 groups passed";
+
+    -- Post the next RAW1 configuration in a gap between valid samples.
+    -- This gate must still use its admitted mode, first tick and quotas.
+    configure('1', 0, 2, 6, 49, 149, true);
+    accept_gate;
+    send_samples(0, 3);
+    configure('1', 3, 1, 5, 19, 59);
+    wait until falling_edge(adc_clk);
+    send_samples(3, 9);
+    finish_gate;
+    stall_raw_word(x"52415734");
+    stall_raw_word(x"0006000f");
+    stall_raw_word(u32(2));
+    for ch in 0 to 3 loop
+      stalled_sample := adc_samples(ch, 2);
+      stall_raw_word(stalled_sample(31 downto 0));
+      stalled_sample := adc_samples(ch, 7);
+      stall_raw_word(stalled_sample(63 downto 32));
+    end loop;
+    stall_raw_word(x"fefefefe");
+    check_event(true, 0, 2, 6, 49, 149, true);
+    accept_gate;
+    send_samples(0, 7);
+    finish_gate;
+    check_event(true, 3, 1, 5, 19, 59);
+    report "PASS RAW4 frozen window, stalls across all bank boundaries and RAW1 retry";
     finish;
   end process;
 end architecture;
