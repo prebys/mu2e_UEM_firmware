@@ -88,6 +88,14 @@ int main(void) {
   probes=0; pending=1; error=0;
   cmd[1]="cf00009c"; cmd[2]="7";
   assert(cmd_poke(3,cmd)==0 && reg==0x52410007);
+  /* Monitor 1.05 must preserve bit 4 in its expected readback on v29.11.
+     The simulated bus only supplies the signature. Hardware validates the mode. */
+  UEM_IDENTITY[1]=0x001d000b;
+  UEM_IDENTITY[4]=0xff;
+  cmd[2]="11";
+  assert(cmd_poke(3,cmd)==0 && reg==0x52410011);
+  cmd[2]="0";
+  assert(cmd_poke(3,cmd)==0 && reg==0x52410000);
   cmd[1]="cf000044"; cmd[2]="11E1A300";
   assert(cmd_poke(3,cmd)==0 && reg==300000000);
   const char *configure[] = {"stream", "192.168.40.2", "48879", "off"};

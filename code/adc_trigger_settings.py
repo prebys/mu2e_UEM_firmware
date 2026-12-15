@@ -19,6 +19,7 @@ n_subevn = 100
 waveform_length = 0  # Requested raw groups minus one, for the legacy register convention.
 raw_adc_enabled = False
 raw_adc_channel = 0
+raw_adc_all_channels = False  # RAW4 requires enabled, selector zero and <=128 groups per ADC.
 raw_adc_first_tick = 0
 peakfinding_thr = -100
 n_peaks = 50
@@ -55,6 +56,7 @@ RAW_FIRST_TICK = 0xcf0000a0
 RAW_GROUPS = 0xcf000048
 RAW_CONTROL_SIGNATURE = 0x52410000
 RAW_CONTROL_BUSY = 8
+RAW4_CONTROL = 0x11
 PEAK_HEIGHT_LIMIT = 0xcf000054
 PEAK_AREA_LIMIT = 0xcf000058
 # The hardware stores each per-channel quota as a last-word index.
@@ -67,25 +69,65 @@ class RawCaptureSettings:
     channel: int
     start_tick: int
     groups: int
+    raw4: bool = False
+
+    def __post_init__(self):
+        if type(self.enabled) is not bool or type(self.raw4) is not bool:
+            raise ValueError("Raw ADC enable and RAW4 selection must be boolean")
+        if (any(type(v) is not int for v in (self.channel, self.start_tick, self.groups))
+                or not (0 <= self.channel <= 3 and 0 <= self.start_tick <= 65535
+                        and 1 <= self.groups <= (128 if self.raw4 else 512))):
+            raise ValueError("Raw ADC channel, first tick or group count is out of range")
+        if self.raw4 and (not self.enabled or self.channel != 0):
+            raise ValueError("RAW4 requires enabled capture and channel selector zero")
+
+    @property
+    def control(self):
+        return RAW4_CONTROL if self.raw4 else (self.channel << 1) | int(self.enabled)
+
+    def packet_words(self, height_limit, area_limit):
+        """Quota charged to one packet, using the two last-index registers."""
+        raw_words = (8 if self.raw4 else 2) * self.groups if self.enabled else 0
+        words = 4 * (height_limit + area_limit) + raw_words
+        if words > PACKET_QUOTA_WORDS:
+            raise ValueError("Raw ADC window and peak limits exceed the packet budget")
+        return words
 
     def metadata(self):
         return {
             "Raw Data Length": self.groups - 1,
             "Raw ADC Enabled": int(self.enabled),
             "Raw ADC Channel": self.channel,
+            **({"Raw ADC Channel Mask": 15} if self.raw4 else {}),
             "Raw ADC First Tick": self.start_tick,
             "Raw ADC Groups": self.groups,
         }
+
+
+def _require_raw4(command):
+    # The standalone setup script runs from code/ without the analysis package.
+    # Every RAW1 image shares the signature, so it cannot authorize bit 4.
+    response = command("ver").replace("\r", "")
+    builds = re.findall(r"^UEM identity 55454d31 firmware 001d000b build ([0-9a-f]{8}) "
+                        r"format 00000002 capabilities 000000ff$", response, re.M)
+    banner = "Purdue debug monitor 1.05 - AMC502+XAUI+FMC228(1) version."
+    if (response.count("Purdue debug monitor ") != 1 or banner not in response.splitlines()
+            or response.count("UEM identity ") != 1 or len(builds) != 1
+            or not 0 < int(builds[0], 16) <= 0x7fffffff):
+        raise RuntimeError("RAW4 requires verified v29.11 firmware and monitor 1.05")
 
 
 def _read_raw_control(command):
     deadline = time.monotonic() + 1
     while True:
         value = read_register(command, RAW_CONTROL)
-        if value & 0xfffffff0 != RAW_CONTROL_SIGNATURE:
+        if value & 0xffff0000 != RAW_CONTROL_SIGNATURE:
             return None
         if not value & RAW_CONTROL_BUSY:
-            return value & 7
+            control = value & 0xffff
+            if control > 7 and control != RAW4_CONTROL:
+                raise RuntimeError(f"Invalid Raw ADC control {value:08x}")
+            return control
         if time.monotonic() >= deadline:
             raise RuntimeError("Raw ADC settings did not settle")
 
@@ -95,8 +137,11 @@ def read_raw_settings(command) -> RawCaptureSettings | None:
     control = _read_raw_control(command)
     if control is None:
         return None
-    return RawCaptureSettings(bool(control & 1), control >> 1,
-                              read_register(command, RAW_FIRST_TICK), read_register(command, RAW_GROUPS))
+    if control == RAW4_CONTROL:
+        _require_raw4(command)
+    return RawCaptureSettings(bool(control & 1), (control >> 1) & 3,
+                              read_register(command, RAW_FIRST_TICK), read_register(command, RAW_GROUPS),
+                              raw4=control == RAW4_CONTROL)
 
 
 def check_gate(command, ticks):
@@ -121,37 +166,43 @@ def write_gate(command, ticks):
 
 
 def _write_verified(command, address, value):
-    command(f"poke {address:08x} {value:x}")
+    response = command(f"poke {address:08x} {value:x}")
+    if isinstance(response, str) and ("Setting rejected." in response or "acknowledgement timeout" in response):
+        raise RuntimeError(f"FPGA capture setting was not acknowledged at {address:08x}")
     observed = _read_raw_control(command) if address == RAW_CONTROL else read_register(command, address)
     if observed != value:
         raise RuntimeError(f"FPGA capture setting did not verify at {address:08x}")
 
 
+def _disarm_raw(command, control):
+    if control & 1:
+        # RAW4 has no disabled encoding with bit 4 set.
+        control = 0 if control == RAW4_CONTROL else control & ~1
+        _write_verified(command, RAW_CONTROL, control)
+    return control
+
+
 def configure_raw(command, *, enabled: bool, channel: int, start_tick: int,
-                  groups: int) -> RawCaptureSettings:
-    """Apply an idle raw window and return its readback for the capture header."""
+                  groups: int, raw4: bool = False) -> RawCaptureSettings:
+    """Select RAW4 with enabled=True, channel=0, raw4=True. Disarm with enabled=False, channel=0."""
+    requested = RawCaptureSettings(enabled, channel, start_tick, groups, raw4)
     require_stream_off(command)
-    if (type(enabled) is not bool or any(type(v) is not int for v in (channel, start_tick, groups))
-            or not (0 <= channel <= 3 and 0 <= start_tick <= 65535 and 1 <= groups <= 512)):
-        raise ValueError("Raw ADC channel, first tick or group count is out of range")
     control = _read_raw_control(command)
     if control is None:
-        raise RuntimeError("The loaded image does not support RAW1")
+        mode = "RAW4" if raw4 else "RAW1"
+        raise RuntimeError(f"The loaded image does not support {mode}")
+    if raw4 or control == RAW4_CONTROL:
+        _require_raw4(command)
     if enabled:
-        peak_words = read_register(command, PEAK_HEIGHT_LIMIT) + read_register(command, PEAK_AREA_LIMIT)
-        if 4 * peak_words + 2 * groups > PACKET_QUOTA_WORDS:
-            raise ValueError("Raw ADC window and peak limits exceed the packet budget")
+        requested.packet_words(read_register(command, PEAK_HEIGHT_LIMIT), read_register(command, PEAK_AREA_LIMIT))
 
-    if control & 1:
-        control &= ~1
-        _write_verified(command, RAW_CONTROL, control)
+    control = _disarm_raw(command, control)
     _write_verified(command, RAW_FIRST_TICK, start_tick)
     _write_verified(command, RAW_GROUPS, groups)
-    requested = channel << 1 | int(enabled)
-    if requested != control:
-        _write_verified(command, RAW_CONTROL, requested)
+    if requested.control != control:
+        _write_verified(command, RAW_CONTROL, requested.control)
     observed = read_raw_settings(command)
-    if observed != RawCaptureSettings(enabled, channel, start_tick, groups):
+    if observed != requested:
         raise RuntimeError("Raw ADC profile readback did not verify")
     return observed
 
@@ -190,9 +241,7 @@ def validate_profile():
         ("threshold", peakfinding_thr, -32768, 32767),
         ("height words", peakhigh_count, 2, 512),
         ("area words", peakarea_count, 6, 512),
-        ("RAW1 groups minus one", waveform_length, 0, 511),
-        ("RAW1 channel", raw_adc_channel, 0, 3),
-        ("RAW1 first tick", raw_adc_first_tick, 0, 65535),
+        ("Raw ADC groups minus one", waveform_length, 0, 511),
         ("test mode", fpga_test_mode, 0, 15),
         ("fast detect low", lower_threshold, 0, 8191),
         ("fast detect high", upper_threshold, 0, 8191),
@@ -202,13 +251,11 @@ def validate_profile():
             raise ValueError(f"{name} must be an integer from {low} to {high}")
     if lower_threshold > upper_threshold:
         raise ValueError("Fast detect low threshold exceeds the high threshold")
-    if type(raw_adc_enabled) is not bool:
-        raise ValueError("RAW1 enable must be boolean")
     if peakhigh_count % 2 or peakarea_count % 6:
         raise ValueError("Peak quotas must contain complete height and area records")
-    raw_words = (waveform_length + 1) * 2 if raw_adc_enabled else 0
-    if 4 * (peakhigh_count - 1 + peakarea_count - 1) + raw_words > PACKET_QUOTA_WORDS:
-        raise ValueError("RAW1 window and peak limits exceed the packet budget")
+    raw = RawCaptureSettings(raw_adc_enabled, raw_adc_channel, raw_adc_first_tick,
+                             waveform_length + 1, raw_adc_all_channels)
+    raw.packet_words(peakhigh_count - 1, peakarea_count - 1)
 
 
 def apply_settings(command):
@@ -216,7 +263,11 @@ def apply_settings(command):
     check_gate(command, trigger_delay)
     raw_control = _read_raw_control(command)
     if raw_control is None and raw_adc_enabled:
-        raise RuntimeError("The loaded image does not support RAW1")
+        mode = "RAW4" if raw_adc_all_channels else "RAW1"
+        raise RuntimeError(f"The loaded image does not support {mode}")
+    if raw_adc_all_channels or raw_control == RAW4_CONTROL:
+        require_stream_off(command)
+        _require_raw4(command)
     quotas = [(PEAK_HEIGHT_LIMIT, peakhigh_count - 1), (PEAK_AREA_LIMIT, peakarea_count - 1)]
     if raw_control is not None:
         # v29.9+ checks each write, even with RAW1 disarmed. Keep the
@@ -226,8 +277,8 @@ def apply_settings(command):
         old_area = read_register(command, PEAK_AREA_LIMIT)
         if 4 * (peakhigh_count - 1 + old_area) > PACKET_QUOTA_WORDS:
             quotas.reverse()
-    if raw_control is not None and raw_control & 1:
-        _write_verified(command, RAW_CONTROL, raw_control & ~1)
+    if raw_control is not None:
+        _disarm_raw(command, raw_control)
     fpga_settings = {
         0xcf00003c: int(trigger_setting, 16),
         GATE_REGISTER: trigger_delay,
@@ -270,7 +321,8 @@ def apply_settings(command):
 
     if raw_control is not None:
         return configure_raw(command, enabled=raw_adc_enabled, channel=raw_adc_channel,
-                             start_tick=raw_adc_first_tick, groups=waveform_length + 1)
+                             start_tick=raw_adc_first_tick, groups=waveform_length + 1,
+                             raw4=raw_adc_all_channels)
 
 
 if __name__ == "__main__":

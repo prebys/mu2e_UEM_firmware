@@ -1,4 +1,6 @@
-# Versioned raw ADC window in v29.4 and v29.5
+# Versioned raw ADC windows
+
+## RAW1 from v29.4 onward
 
 A raw-enabled gate inserts one RAW1 section in subevent 0, between its common
 header and the existing peak block. With raw disabled, the peak block begins
@@ -31,3 +33,49 @@ before adjusting the window or peak quotas. The image rejects enabling when
 `4 * (height_limit_register + area_limit_register) + 2 * groups > 1976`.
 This leaves 64 words for framing and reader latency under the 8,160-byte UDP
 payload limit.
+
+## Simultaneous RAW4 on v29.11
+
+This opt-in mode takes one common window from ADCs 0, 1, 2 and 3 on the
+same accepted gate. All four banks advance on the same valid write edge.
+There is no pretrigger buffer. The input causing fast detect can be any
+enabled channel. Trigger selection does not change the four recorded channels.
+
+Use the matching host and verify identity 001d000b, a nonzero build ID,
+monitor 1.05, format 2 and capabilities 000000ff. The RAW1 register
+signature alone cannot identify this feature. While idle with the receiver
+closed, disarm raw capture and choose the window, subevents and quotas.
+Use 1–128 groups per channel. One group is four samples covering 4 ns.
+The following bound uses the two register values, each one less than the
+corresponding word count in the file header.
+
+```text
+4 * (height_limit_register + area_limit_register) + 8 * groups <= 1976
+```
+
+The private capture helper accepts `enabled=True, channel=0, start_tick=0,
+groups=128, raw4=True`. The exact enable command is `0x11` at `cf00009c`.
+Verify settled readback `0x52410011`, group count and first tick before
+acquisition. Record `Raw ADC Channel Mask: 15`. The zero channel field
+reflects the selector bits. `Raw ADC Groups` gives the requested count
+per channel. Keep `Raw Data Length` equal to that count minus one.
+A rejected write requires inspection of the reason and idle state.
+Do not start with stale metadata. After a managed stop and drain, disarm
+with control zero before changing the quotas. Remove the mask when returning
+to RAW1 or disabling raw capture.
+
+| Subevent 0, after the common header | Encoding, little-endian |
+| --- | --- |
+| Marker | `0x52415734` |
+| Descriptor | Actual groups per ADC in bits 31:16, `0x000f` in bits 15:0 |
+| First tick | Common requested first tick |
+| Samples | ADC 0, then 1, then 2, then 3. Each block has the same number of quartets, signed 16-bit transport values in chronological order. |
+| Trailer | One `0xfefefefe` followed by the peak section |
+
+Parse by count because waveform samples can contain any marker pattern.
+A short gate may yield fewer quartets, including zero, on all four channels.
+Later subevents carry peak data only. The decoder exposes four ordered
+`SubEvent.raw_windows` and the associated per-channel records. For RAW1,
+the original single `raw_window` accessor still works. The
+[analysis schema](../python_analysis/event_types_metadata.md) describes
+the ROOT output and sample coordinates.

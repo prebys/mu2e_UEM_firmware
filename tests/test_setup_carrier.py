@@ -36,6 +36,7 @@ class Board:
         self.reply_destination = "0.0.0.0 0-->0"
         self.raw_supported = False
         self.raw_pending = False
+        self.version = None
 
     @property
     def seconds(self):
@@ -44,6 +45,8 @@ class Board:
     def command(self, line, *, trace=True):
         self.commands.append(line)
         words = line.split()
+        if line == "ver" and self.version is not None:
+            return self.version
         if words[0] == "poke":
             address, value = (int(word, 16) for word in words[1:])
             self.registers[address] = value
@@ -261,6 +264,113 @@ class SetupCarrierTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, message):
                     self.run_setup()
                 self.assertEqual(self.header.read_text(), adc_trigger_settings.SETTINGS_UNVERIFIED)
+
+
+class RawFourTest(unittest.TestCase):
+    VERSION = ("Purdue debug monitor 1.05 - AMC502+XAUI+FMC228(1) version.\r\n"
+               "UEM identity 55454d31 firmware 001d000b build 00123456 "
+               "format 00000002 capabilities 000000ff\r\n$ ")
+
+    def setUp(self):
+        self.board = Board()
+        self.board.raw_supported = True
+        self.board.version = self.VERSION
+        self.board.registers.update({0xcf000054: 49, 0xcf000058: 149, 0xcf000048: 1})
+
+    def arm(self, **changes):
+        args = dict(enabled=True, channel=0, start_tick=0, groups=128, raw4=True)
+        return adc_trigger_settings.configure_raw(self.board.command, **{**args, **changes})
+
+    def writes(self):
+        return [line for line in self.board.commands if line.startswith(("poke ", "wspi "))]
+
+    def test_profile_and_return_to_default(self):
+        p = adc_trigger_settings
+        self.board.registers[p.RAW_CONTROL] = 7
+        with patch.multiple(p, raw_adc_all_channels=True, raw_adc_enabled=True, waveform_length=127,
+                            peakhigh_count=50, peakarea_count=150, trigger_delay=25000, n_subevn=1):
+            observed = p.apply_settings(self.board.command)
+        self.assertEqual(observed.metadata(), {
+            "Raw ADC Enabled": 1, "Raw ADC Channel": 0, "Raw ADC Channel Mask": 15,
+            "Raw ADC First Tick": 0, "Raw ADC Groups": 128, "Raw Data Length": 127,
+        })
+        self.assertEqual(self.writes()[0], "poke cf00009c 6")
+        self.assertEqual(self.writes()[-3:], ["poke cf0000a0 0", "poke cf000048 80", "poke cf00009c 11"])
+        self.board.commands.clear()
+        disabled = p.apply_settings(self.board.command)
+        self.assertEqual(self.writes()[0], "poke cf00009c 0")
+        self.assertEqual(disabled, p.RawCaptureSettings(False, 0, 0, 1))
+        self.assertNotIn("Raw ADC Channel Mask", disabled.metadata())
+
+    def test_identity_and_idle_required_before_any_write(self):
+        for bad in ("", self.VERSION * 2, self.VERSION.replace("1.05", "1.04"),
+                    self.VERSION.replace("001d000b", "001d000a"), self.VERSION.replace("000000ff", "0000007f"),
+                    self.VERSION.replace("00123456", "00000000"), self.VERSION.replace("00123456", "80000000"),
+                    self.VERSION.replace("00000002", "00000001")):
+            self.board.version = bad
+            with self.subTest(bad=bad), self.assertRaisesRegex(RuntimeError, "verified v29.11"):
+                self.arm()
+            with patch.multiple(adc_trigger_settings, raw_adc_all_channels=True, raw_adc_enabled=True), \
+                    self.assertRaisesRegex(RuntimeError, "verified v29.11"):
+                adc_trigger_settings.apply_settings(self.board.command)
+        self.board.version = self.VERSION
+        self.board.streaming = True
+        with self.assertRaisesRegex(RuntimeError, "stream must be off"):
+            self.arm()
+        self.assertFalse(self.writes())
+
+    def test_raw4_range_and_word_budget(self):
+        for invalid in (dict(groups=0), dict(groups=129), dict(groups=True), dict(start_tick=65536),
+                        dict(channel=1), dict(enabled=False), dict(raw4=1)):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.arm(**invalid)
+        self.assertEqual(self.board.commands, [])
+        self.board.registers.update({0xcf000054: 99, 0xcf000058: 299})
+        with self.assertRaisesRegex(ValueError, "packet budget"):
+            self.arm(groups=49)
+        with patch.multiple(adc_trigger_settings, raw_adc_all_channels=True, raw_adc_enabled=True,
+                            waveform_length=48), self.assertRaisesRegex(ValueError, "packet budget"):
+            adc_trigger_settings.apply_settings(self.board.command)
+        self.assertFalse(self.writes())
+        exact = self.arm(groups=48, start_tick=65535)
+        self.assertEqual(exact.packet_words(99, 299), 1976)
+        self.assertEqual(exact.start_tick, 65535)
+        self.board.commands.clear()
+        one = self.arm(raw4=False, channel=3, groups=192)
+        self.assertNotIn("Raw ADC Channel Mask", one.metadata())
+        self.assertEqual(self.writes(), ["poke cf00009c 0", "poke cf0000a0 0", "poke cf000048 c0",
+                                         "poke cf00009c 7"])
+
+    def test_control_readback_is_exact(self):
+        p = adc_trigger_settings
+        for control in range(8):
+            self.board.registers[p.RAW_CONTROL] = control
+            self.assertEqual(p.read_raw_settings(self.board.command).control, control)
+        self.assertNotIn("ver", self.board.commands)
+        for control in (0x10, 0x12, 0x13, 0x17, 0x20, 0x1011):
+            self.board.registers[p.RAW_CONTROL] = control
+            with self.subTest(control=control), self.assertRaisesRegex(RuntimeError, "Invalid Raw ADC control"):
+                self.arm()
+        self.board.registers[p.RAW_CONTROL] = 0x19
+        with patch.object(p.time, "monotonic", side_effect=(0, 2)), self.assertRaisesRegex(RuntimeError, "settle"):
+            self.arm()
+        self.assertFalse(self.writes())
+
+    def test_rejected_same_value_and_missing_mode_bit_do_not_verify(self):
+        def rejected(line, **kwargs):
+            if line == "poke cf0000a0 0":  # Readback alone would match the old value.
+                return "Setting rejected. Check range and retry at idle. Status 00000022"
+            return self.board.command(line, **kwargs)
+
+        def dropped_bit(line, **kwargs):
+            if line == "poke cf00009c 11":
+                line = "poke cf00009c 1"
+            return self.board.command(line, **kwargs)
+
+        for command, address in ((rejected, "cf0000a0"), (dropped_bit, "cf00009c")):
+            with self.subTest(address=address), self.assertRaisesRegex(RuntimeError, address):
+                adc_trigger_settings.configure_raw(command, enabled=True, channel=0, start_tick=0,
+                                                   groups=128, raw4=True)
 
 
 class MonitorTest(unittest.TestCase):
