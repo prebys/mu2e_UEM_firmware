@@ -837,7 +837,7 @@ begin
   fifo_adc_data_in(2) <= adc_data_out(2)(31 downto 0) & adc_data_out(2)(63 downto 32);
   fifo_adc_data_in(3) <= adc_data_out(3)(31 downto 0) & adc_data_out(3)(63 downto 32) ;      
 
-  -- RAW1 takes exactly the configuration used by the trigger on this edge.
+  -- Both raw modes take the same ADC-domain settings as the accepted gate.
   raw_config <= adc_profile.raw_mode(0) & adc_profile.raw_mode(2 downto 1) &
                 adc_profile.first_tick & adc_profile.groups(9 downto 0) &
                 adc_profile.height_limit(8 downto 0) & adc_profile.area_limit(8 downto 0);
@@ -848,6 +848,7 @@ begin
       port map (
         bus_clk => busclk, adc_clk => jesd204_core_clk, readout_clk => gbe_stream_clk,
         config_write => '0', config_in => raw_config, config_status => open,
+        raw4 => adc_profile.raw_mode(4),
         adc_reset => gate_reset, gate_accept => gate_accept, sample_valid => wr_data,
         -- These groups have the same lane order as peakfinding's data_org0 through data_org3.
         channel0 => adc_data_out(0), channel1 => adc_data_out(1),
@@ -1257,7 +1258,7 @@ begin
             -- Read-only hardware identity. The build recipe allocates a fresh
             -- nonzero ID for each routed image. Zero denotes a development build.
             when x"00a8" => latched_data <= x"55454d31"; -- UEM1 register layout
-            when x"00ac" => latched_data <= x"001d000a"; -- major:minor
+            when x"00ac" => latched_data <= x"001d000b"; -- major:minor
             when x"00b0" => latched_data <= std_logic_vector(to_unsigned(uem_build_id, 32));
             when x"00b4" => latched_data <= x"00000002"; -- 32-bit peak timestamps
             when x"00b8" =>
@@ -1266,7 +1267,8 @@ begin
               if experimental_gate_ack then
                 -- Bit 5: checked settings and coordinated stream drain.
                 -- Bit 6: coordinated reader reset and partial-packet cancellation.
-                latched_data <= x"0000007f";
+                -- Bit 7: simultaneous four-channel raw capture.
+                latched_data <= x"000000ff";
               else
                 latched_data <= (others => '0');
               end if;
@@ -1280,7 +1282,8 @@ begin
               latched_data <= bus_profile.groups;
             when address_raw_control =>
               if experimental_gate_ack then
-                latched_data <= x"5241000" & config_status(3) & bus_profile.raw_mode;
+                latched_data <= x"524100" & "000" & bus_profile.raw_mode(4) &
+                                config_status(3) & bus_profile.raw_mode(2 downto 0);
               else
                 latched_data <= x"f8f8f8f8";
               end if;

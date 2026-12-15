@@ -11,7 +11,8 @@ package uem_profile is
     prescale : std_logic_vector(15 downto 0);
     gate_ticks, groups, submax, threshold, height_limit, area_limit : word_t;
     card : std_logic;
-    raw_mode : std_logic_vector(2 downto 0);
+    -- Bit 4 selects RAW4. Bit 3 is reserved for pending on bus readback.
+    raw_mode : std_logic_vector(4 downto 0);
     first_tick : std_logic_vector(15 downto 0);
   end record;
 
@@ -19,7 +20,7 @@ package uem_profile is
   constant initial_settings : settings_t := (
     buffer_csr => x"00000001", trigger_mask => x"00", prescale => x"0000",
     groups => x"00000001", height_limit => x"00000001", area_limit => x"00000005",
-    card => '0', raw_mode => "000", first_tick => x"0000", others => x"00000000"
+    card => '0', raw_mode => "00000", first_tick => x"0000", others => x"00000000"
   );
   function is_setting(address : reg_t) return boolean;
   function changed(old : settings_t; address : reg_t; data : word_t) return settings_t;
@@ -52,24 +53,28 @@ package body uem_profile is
       when x"0054" => p.height_limit := data;
       when x"0058" => p.area_limit := data;
       when x"0078" => p.card := data(0);
-      when x"009c" => p.raw_mode := data(2 downto 0);
+      when x"009c" => p.raw_mode := data(4 downto 0);
       when x"00a0" => p.first_tick := data(15 downto 0);
       when others => null;
     end case;
     return p;
   end;
 
-  -- Four peak channels share the descriptor. Count fields are words minus
-  -- one. RAW1 contributes two words per group only in the first subevent.
+  -- Four peak channels share the descriptor. Peak limits are words minus
+  -- one. In subevent zero each raw group adds one word pair per enabled ADC.
   function fits(p : settings_t) return boolean is
-    variable words : unsigned(11 downto 0);
+    variable pairs, raw_pairs : unsigned(11 downto 0);
   begin
-    words := shift_left(resize(unsigned(p.height_limit(8 downto 0)), 12) +
+    pairs := shift_left(resize(unsigned(p.height_limit(8 downto 0)), 12) +
                         unsigned(p.area_limit(8 downto 0)), 1);
     if p.raw_mode(0) = '1' then
-      words := words + unsigned(p.groups(9 downto 0));
+      raw_pairs := resize(unsigned(p.groups(9 downto 0)), raw_pairs'length);
+      if p.raw_mode(4) = '1' then
+        raw_pairs := shift_left(raw_pairs, 2);
+      end if;
+      pairs := pairs + raw_pairs;
     end if;
-    return words <= 988;
+    return pairs <= 988; -- 1976 words
   end;
 
   -- Compile the set of legal six-word boundaries into a small lookup table.
@@ -96,7 +101,12 @@ package body uem_profile is
       when x"0058" => return old.raw_mode(0) = '0' and v <= 511 and
                             area_ok(to_integer(v(8 downto 0))) = '1' and fits(changed(old, address, data));
       when x"0078" => return v <= 1;
-      when x"009c" => return v <= 7 and fits(changed(old, address, data));
+      when x"009c" =>
+        -- Groups are programmed while disarmed. Only the exact RAW4
+        -- command may set bit 4, with 1..128 groups per channel.
+        return (v <= 7 or (data = x"00000011" and unsigned(old.groups) >= 1
+                           and unsigned(old.groups) <= 128))
+               and fits(changed(old, address, data));
       when x"00a0" => return old.raw_mode(0) = '0' and v <= 65535;
       when others => return true;
     end case;
