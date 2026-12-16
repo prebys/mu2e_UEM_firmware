@@ -1264,7 +1264,13 @@ begin
             -- Read-only hardware identity. The build recipe allocates a fresh
             -- nonzero ID for each routed image. Zero denotes a development build.
             when x"00a8" => latched_data <= x"55454d31"; -- UEM1 register layout
-            when x"00ac" => latched_data <= x"001d000b"; -- major:minor
+            when x"00ac" =>
+              -- Keep the version tied to the detector actually elaborated.
+              if use_recycled_v2 then
+                latched_data <= x"001d000c"; -- v29.12
+              else
+                latched_data <= x"001d000b"; -- v29.11
+              end if;
             when x"00b0" => latched_data <= std_logic_vector(to_unsigned(uem_build_id, 32));
             when x"00b4" => latched_data <= x"00000002"; -- 32-bit peak timestamps
             when x"00b8" =>

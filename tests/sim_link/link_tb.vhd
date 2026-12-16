@@ -413,7 +413,11 @@ begin
     wait for 200 ns;
     started <= '1';
     check(x"cf0000a8", x"55454d31");
-    check(x"cf0000ac", x"001d000b");
+    if use_recycled_v2 then
+      check(x"cf0000ac", x"001d000c");
+    else
+      check(x"cf0000ac", x"001d000b");
+    end if;
     check(x"cf0000b0", bits(1234));
     check(x"cf0000b4", bits(2));
     check(x"cf0000b8", bits(255));
