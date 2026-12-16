@@ -33,7 +33,8 @@ use work.uem_profile.all;
 
 entity fmc228_interface is
   generic (experimental_gate_ack : boolean := false;
-           uem_build_id : natural := 0);
+           uem_build_id : natural := 0;
+           use_recycled_v2 : boolean := false);
   port (
     u : out std_logic_vector(2 downto 0);
     trig_in : in std_logic;
@@ -262,6 +263,7 @@ architecture RTL of fmc228_interface is
   end component;
 
   component peakfinding
+   generic (use_recycled_v2 : boolean := false);
    port (
    rst : in std_logic;
    clk_a : in std_logic;
@@ -903,6 +905,7 @@ begin
   end generate;
 
  pf_0_imp : peakfinding
+    generic map (use_recycled_v2 => use_recycled_v2)
     port map (
       rst => fifo_rst,
       readout_reset => event_reset,
@@ -928,6 +931,7 @@ begin
     );
     
  pf_1_imp : peakfinding
+    generic map (use_recycled_v2 => use_recycled_v2)
    port map (
       rst => fifo_rst,
       readout_reset => event_reset,
@@ -953,6 +957,7 @@ begin
     );
 
  pf_2_imp : peakfinding
+    generic map (use_recycled_v2 => use_recycled_v2)
    port map (
      rst => fifo_rst,
      readout_reset => event_reset,
@@ -978,6 +983,7 @@ begin
     );
 
  pf_3_imp : peakfinding
+    generic map (use_recycled_v2 => use_recycled_v2)
    port map (
     rst => fifo_rst,
     readout_reset => event_reset,

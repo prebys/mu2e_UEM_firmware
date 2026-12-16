@@ -132,6 +132,20 @@
           <Attr Name="UsedIn" Val="simulation"/>
         </FileInfo>
       </File>
+      <File Path="$PPRDIR/../src/hdl/recycled_peak.vhd">
+        <FileInfo>
+          <Attr Name="Library" Val="hep337dev"/>
+          <Attr Name="UsedIn" Val="synthesis"/>
+          <Attr Name="UsedIn" Val="simulation"/>
+        </FileInfo>
+      </File>
+      <File Path="$PPRDIR/../src/hdl/recycled_area_fifo.vhd">
+        <FileInfo>
+          <Attr Name="Library" Val="hep337dev"/>
+          <Attr Name="UsedIn" Val="synthesis"/>
+          <Attr Name="UsedIn" Val="simulation"/>
+        </FileInfo>
+      </File>
       <File Path="$PPRDIR/../src/hdl/sumarea_module.vhd">
         <FileInfo>
           <Attr Name="Library" Val="hep337dev"/>

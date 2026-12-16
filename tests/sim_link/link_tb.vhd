@@ -11,7 +11,8 @@ use hep337dev.iobus.all;
 use hep337dev.gbe.all;
 
 entity link_tb is
-  generic (phase_ps : natural := 500; raw4_test : boolean := false);
+  generic (phase_ps : natural := 500; raw4_test : boolean := false;
+           use_recycled_v2 : boolean := false);
 end entity;
 
 architecture test of link_tb is
@@ -87,7 +88,8 @@ begin
     );
 
   fmc : entity hep337dev.fmc228_interface
-    generic map (experimental_gate_ack => true, uem_build_id => 1234)
+    generic map (experimental_gate_ack => true, uem_build_id => 1234,
+                 use_recycled_v2 => use_recycled_v2)
     port map (
       stream_requested => requested, stream_active_adc => active,
       u => open, trig_in => fmc0, trig_in_card1 => fmc1, trig_out => open,

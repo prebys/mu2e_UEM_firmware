@@ -22,7 +22,7 @@ from sim_timing.format_check import adc_groups, record
 from sim_udp.verify import check_frames
 
 
-def compile_design(out, simulator):
+def compile_design(out, simulator, recycled=False):
     exe = os.environ.get(simulator.upper(), simulator)
     print(command([exe, "--version"], "version.log").splitlines()[0], flush=True)
     if simulator == "ghdl":
@@ -37,7 +37,8 @@ def compile_design(out, simulator):
         run = ["link_tb", "-r", "--exit-severity=error", "link_tb"]
 
     models = HERE.parent / "sim_udp/fifo_models.vhd"
-    readers = [HDL / "peakfinding.vhd", HDL / "peakdata_stream.vhd"]
+    readers = [HDL / "recycled_peak.vhd", HDL / "recycled_area_fifo.vhd",
+               HDL / "peakfinding.vhd", HDL / "peakdata_stream.vhd"]
 
     def analyze_lib(lib, files):
         args = analyze.copy()
@@ -52,7 +53,8 @@ def compile_design(out, simulator):
                              HERE / "jesd_model.vhd", models, *readers, HDL / "fmc228_interface.vhd"])
     command([*analyze, HERE / "link_tb.vhd"], "bench.log")
     return lambda phase, raw4=False: [*simulate, f"-gphase_ps={phase}",
-                                      f"-graw4_test={str(raw4).lower()}", *run]
+                                      f"-graw4_test={str(raw4).lower()}",
+                                      f"-guse_recycled_v2={str(recycled).lower()}", *run]
 
 
 def packet(number, sub, nsub, raw, channels):
@@ -74,7 +76,21 @@ def packet(number, sub, nsub, raw, channels):
     return struct.pack(f"<{len(words)}I", *words)
 
 
-def expected():
+def pulse_record(pulse, start, recycled):
+    if recycled:
+        # Threshold -500. Sample 5 opens the window two words before
+        # this fixture. The last four samples confirm release at 12.
+        samples = [32, 32] + [x for row in pulse[:3] for x in row]
+        i = samples.index(min(samples))
+        offset, lane = divmod(i - 2, 4)
+        return record(lane, samples[i], sum(samples), sum(samples[:i + 1]),
+                      start + offset + 2, start + 1, start + 5)
+    tick = start + 5
+    full = sum(pulse[2])
+    return record(3, pulse[3][3], full, full, tick, tick - 1, tick)
+
+
+def expected(recycled=False):
     # Five equal ADC3 pulses spaced by 32 ADC clocks. Vary the quota, raw
     # enable and first tick across gates, retaining continuous event IDs.
     pulse = [row[3] for row in adc_groups()[18:22]]
@@ -83,9 +99,7 @@ def expected():
     for i in range(5):
         start = 18 + 32 * i
         waveform[start:start + 4] = pulse
-        tick = start + 5
-        full = sum(pulse[2])
-        records.append(record(3, pulse[3][3], full, full, tick, tick - 1, tick))
+        records.append(pulse_record(pulse, start, recycled))
     number = 0
     for quota, groups, first in [(1, 192, 0), (2, 0, 0), (50, 192, 8), (50, 192, 8)]:
         for sub in range(5):
@@ -100,7 +114,7 @@ def expected():
             yield packet(number, sub, 5, raw, [[], [], [], peaks])
 
 
-def expected_fe():
+def expected_fe(recycled=False):
     def window(first, count, single=None):
         if single is None:
             raw = [0x52415734, count << 16 | 15, first]
@@ -118,12 +132,11 @@ def expected_fe():
     # After the 128 ramp ticks and 32 idle ticks, the four ADCs receive
     # identical pulses spaced four ticks apart, repeated every 32 ticks.
     pulse = [row[3] for row in adc_groups()[18:22]]
-    full = sum(pulse[2])
     peaks = [[] for _ in range(4)]
     for ch in range(4):
         for i in range(25):
-            tick = 160 + 4 * ch + 32 * i + 5
-            peaks[ch].append(record(3, pulse[3][3], full, full, tick, tick - 1, tick))
+            start = 160 + 4 * ch + 32 * i
+            peaks[ch].append(pulse_record(pulse, start, recycled))
     empty = [()] * 4
     yield packet(1, 0, 1, window(0, 128), peaks)
     yield packet(2, 0, 2, window(2, 3), empty)
@@ -132,7 +145,7 @@ def expected_fe():
     yield packet(5, 0, 1, window(0, 3, single=2), empty)
 
 
-def run_phase(out, phase, simulate, raw4=False):
+def run_phase(out, phase, simulate, raw4=False, recycled=False):
     work = out / (f"raw4-{phase}" if raw4 else f"phase-{phase}")
     work.mkdir()
     os.chdir(work)
@@ -144,7 +157,7 @@ def run_phase(out, phase, simulate, raw4=False):
         line for line in text.splitlines()
         if not ('NUMERIC_STD."<="' in line and re.search(r"(?:@| )(?:2|6|10|14)ns[+:]", line))
     ))
-    check_frames(list(expected_fe() if raw4 else expected()), 0, text)
+    check_frames(list(expected_fe(recycled) if raw4 else expected(recycled)), 0, text)
     wire = Path("wire.hex").read_text()
     rows = wire.splitlines()
     for row in rows:
@@ -163,6 +176,7 @@ def main():
         raise RuntimeError("Run without Python assertion optimization")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--simulator", choices=["ghdl", "nvc"], default="ghdl")
+    parser.add_argument("--recycled-v2", action="store_true", help="exercise Recycled v2 on all channels")
     parser.add_argument("--phase-ps", type=int, choices=range(500, 8000, 1000),
                         help="run just one GMII phase in both trigger modes")
     parser.add_argument("out", nargs="?", type=Path, help="new directory for source adapters, logs and wire captures")
@@ -172,11 +186,11 @@ def main():
         out.mkdir()
     print("Link simulation output in", out, flush=True)
     os.chdir(out)
-    simulate = compile_design(out, args.simulator)
+    simulate = compile_design(out, args.simulator, args.recycled_v2)
     phases = [args.phase_ps] if args.phase_ps else range(500, 8000, 1000)
     runs = []
     for raw4 in (False, True):
-        mode_runs = [run_phase(out, phase, simulate, raw4) for phase in phases]
+        mode_runs = [run_phase(out, phase, simulate, raw4, args.recycled_v2) for phase in phases]
         assert len({row["wire_sha256"] for row in mode_runs}) == 1
         runs.extend(mode_runs)
     (out / "results.json").write_text(json.dumps(runs, indent=2) + "\n")

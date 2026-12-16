@@ -23,6 +23,7 @@ use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 
 entity peakfinding is
+  generic (use_recycled_v2 : boolean := false);
   port (
     rst : in std_logic;
     clk_a : in std_logic;
@@ -50,6 +51,27 @@ entity peakfinding is
 end peakfinding;
 
 architecture Behavioral of peakfinding is
+
+ component recycled_peak
+  port (
+    clk, rst, clear_fifo, inwr : in std_logic;
+    sample0, sample1, sample2, sample3 : in std_logic_vector(15 downto 0);
+    threshold : in std_logic_vector(15 downto 0);
+    fifo_reset, height_valid, area_valid : out std_logic;
+    height_word : out std_logic_vector(63 downto 0);
+    area_frame : out std_logic_vector(191 downto 0)
+  );
+ end component;
+
+ component recycled_area_fifo
+  port (
+    rst, wr_clk, wr_en : in std_logic;
+    frame : in std_logic_vector(191 downto 0);
+    rd_clk, rd_en : in std_logic;
+    valid : out std_logic;
+    dout : out std_logic_vector(31 downto 0)
+  );
+ end component;
 
  component min_module
    port (
@@ -284,6 +306,7 @@ begin
  -- acquisition start. A zero gate has no sample strobe to clear the FIFO.
  producer_reset <= rst or clear_data;
 
+ legacy_detector : if not use_recycled_v2 generate
  sum_imp : sumarea_module
    port map (
     rst => producer_reset,
@@ -320,6 +343,35 @@ begin
     dout_height => fifo_peakhigh_data    
     
    );
+
+ end generate;
+
+ recycled_detector : if use_recycled_v2 generate
+   signal frame : std_logic_vector(191 downto 0);
+   signal height_valid : std_logic;
+ begin
+   detector : recycled_peak
+     port map (
+       clk => clk_a, rst => producer_reset, clear_fifo => clear_data, inwr => inwrdata,
+       sample0 => data_org0, sample1 => data_org1, sample2 => data_org2, sample3 => data_org3,
+       threshold => inthr(15 downto 0), fifo_reset => fifo_reset,
+       height_valid => height_valid, height_word => fifo_peakhigh_data,
+       area_valid => wr_peak_sum, area_frame => frame
+     );
+
+   wr_peak_height <= height_valid and not fifo_full_height;
+   areas : recycled_area_fifo
+     port map (
+       rst => fifo_reset, wr_clk => clk_a, wr_en => wr_peak_sum, frame => frame,
+       rd_clk => clk_b, rd_en => sumarea_rden, valid => sumarea_valid, dout => sumarea_data
+     );
+
+   -- Unused legacy debug ports. The formatter reads the two FIFOs.
+   sumpeak_value <= (others => '0');
+   sumevn_number <= (others => '0');
+   peakhigh_value <= (others => '0');
+   evn_number <= (others => '0');
+ end generate;
 
 -- ph_imp : peakhigh_module
 --   port map (
@@ -363,6 +415,7 @@ begin
         rd_en => peakhigh_rden --rden_height --fifo_rden_height 
    );
 
+ legacy_areas : if not use_recycled_v2 generate
  sumareafifo_imp : sumarea_fifo
     port map (
         rst => fifo_reset,
@@ -376,8 +429,7 @@ begin
         dout => sumarea_data, --fifo_data_out,
         rd_en => sumarea_rden --fifo_rden 
    );
-
-
+ end generate;
 
   -- The request and its history must reset on the same readout clock
   -- as peakdata_stream. The ADC producer reset is not a readout enable.

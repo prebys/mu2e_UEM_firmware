@@ -13,6 +13,6 @@ args=(--std=08 -frelaxed-rules)
 "$ghdl" -r "${args[@]}" buffer_tb --assert-level=error --ieee-asserts=disable-at-0
 
 # Inject records into the production readers for the saturation tests.
-"$ghdl" -a "${args[@]}" "$here"/{fifo_models,peak_stimulus}.vhd "$hdl"/{peakfinding,peakdata_stream}.vhd \
+"$ghdl" -a "${args[@]}" "$here"/{fifo_models,peak_stimulus}.vhd "$hdl"/{recycled_peak,recycled_area_fifo,peakfinding,peakdata_stream}.vhd \
     "$hdl"/{uem_raw_readout,event_module,streampkt,add8,ipheader,txether,crc32}.vhd "$here/gmii_tb.vhd"
 python3 -u "$here/verify.py" "$ghdl"

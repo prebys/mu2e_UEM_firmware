@@ -38,7 +38,7 @@ analyze common "$hdl/TextUtil.vhd"
 analyze hep337dev "$hdl"/{iobus,fmc228,adc_spi,lmk_spi,hmc_spi}.vhd \
     "$here/jesd_model.vhd" "$here/../sim_udp/fifo_models.vhd" \
     "$hdl"/{adc_trigger,sumarea_module,event_module,uem_readout_control,uem_stream_adc,uem_acquisition_settings,uem_raw_readout,lfsr_n,gbe_stream_buffer}.vhd \
-    "$hdl"/{peakfinding,peakdata_stream,fmc228_interface}.vhd
+    "$hdl"/{recycled_peak,recycled_area_fifo,peakfinding,peakdata_stream,fmc228_interface}.vhd
 analyze work "$here/reader_tb.vhd" "$here/reset_edges_tb.vhd"
 
 if [[ $simulator == ghdl ]]; then

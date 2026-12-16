@@ -48,6 +48,7 @@ def compile_path(target):
              "streampkt", "add8", "ipheader", "txether", "crc32")
     subprocess.run([GHDL, "-a", *FLAGS, "--work=common", HDL / "TextUtil.vhd"], check=True)
     subprocess.run([GHDL, "-a", *FLAGS, UDP / "fifo_models.vhd", analyzer,
+                    HDL / "recycled_peak.vhd", HDL / "recycled_area_fifo.vhd",
                     HDL / "peakfinding.vhd", HDL / "peakdata_stream.vhd",
                     *(HDL / f"{name}.vhd" for name in units), UDP / "gmii_tb.vhd"], check=True)
 
