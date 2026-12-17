@@ -96,8 +96,9 @@ class CaptureSettings:
             limits = ((0, 1), (0, 3), (0, 65535), (1, RAW4_MAX_GROUPS if raw4 else 512))
             raw = {name: integer(name, low, high) for name, (low, high) in zip(_RAW, limits, strict=True)}
         if raw4:
-            if identity.get("uem_firmware") != "v29.11":
-                raise CaptureError("RAW4 requires the v29.11 firmware identity and capabilities")
+            # The exact version, format and flags were checked against SUPPORTED above.
+            if not tagged or not (int(identity["uem_capabilities"], 16) & 0x80):
+                raise CaptureError("RAW4 requires a verified four-channel firmware identity")
             raw[_MASK] = integer(_MASK, RAW4_MASK, RAW4_MASK)
             if raw["Raw ADC Enabled"] != 1 or raw["Raw ADC Channel"] != 0:
                 raise CaptureError("RAW4 requires enabled capture and selector zero")

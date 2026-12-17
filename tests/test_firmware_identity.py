@@ -71,6 +71,26 @@ int main(void) { return cmd_ver(1, NULL); }
         self.assertEqual(self.verify().header(), "UEM Firmware: v29.6\nUEM Build ID: 20601b7c\n"
                          "UEM Data Format: 1\nUEM Capabilities: 00000007\n")
 
+    def test_v30_release_keeps_the_hardware_identity(self):
+        reply = (BANNER.replace("1.03", "1.05") + "\nUEM identity 55454d31 firmware 001d000e "
+                 "build 6b24379d format 00000002 capabilities 000003ff\n$ ")
+        self.image = self.image.rename(self.path.parent / "top_fmc228_pcie_v30.0.0.bit")
+        self.receipt = f"{self.image.name}\nBitfile SHA-256: {sha256(self.image)}\n"
+        self.info.update(bitfile=self.image.name, uem_firmware="v29.14", uem_build_id="6b24379d",
+                         uem_data_format=2, uem_capabilities="000003ff", uem_monitor="1.05")
+        with self.assertRaisesRegex(ValueError, "tested v30"):
+            self.verify(reply)
+        with patch("python_analysis.firmware_identity.V30_SHA256", sha256(self.image)):
+            for label in ("v29.14", "v30.0.0"):
+                self.assertEqual(self.verify(reply, uem_firmware=label).version, "v29.14")
+            for old, new in (("6b24379d", "6b24379e"), ("000003ff", "000000ff"), ("001d000e", "001e0000")):
+                with self.subTest(old=old), self.assertRaises(ValueError):
+                    self.verify(reply.replace(old, new))
+            with self.assertRaises(ValueError):
+                self.verify(reply.replace("6b24379d", "6b24379e"), uem_build_id="6b24379e")
+            with self.assertRaises(ValueError):
+                self.verify(reply, uem_firmware="v29.11")
+
     def test_bad_manifest(self):
         for key, value in (("uem_firmware", "v29.4"), ("uem_build_id", "00003456"),
                            ("uem_capabilities", "00000003"), ("uem_data_format", 2),

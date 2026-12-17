@@ -1,4 +1,6 @@
-# UEM v29.14 on Vivado 2025.2
+# UEM v30.0.0 on Vivado 2025.2
+
+The [v30.0.0 release](https://github.com/prebys/mu2e_UEM_firmware/releases/tag/v30.0.0) packages the bench-tested v29.14 image without recompiling it. Use v29.14 when comparing hardware readback and captured data.
 
 This experimental build combines 16-block input 4 replay (`beacf09`), buffered FIFO recovery and its checks (`22da7de`), and the native GTX receiver with clean-word startup (`f489552`). The pipeline base is `e5362db`. The part is `xc7k420tffg1156-2`, the top is `top_fmc228_pcie` and the monitor remains version 1.05. The combined image reports build `6b24379d`, firmware `001d000e`, format 2 and capabilities `000003ff`. Record the bitfile SHA-256 separately. The synthesis generics enable gate acknowledgement, pipelined Recycled v2 and sample replay. The ADC remains the default source until replay is explicitly armed.
 

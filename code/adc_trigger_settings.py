@@ -108,13 +108,18 @@ def _require_raw4(command):
     # The standalone setup script runs from code/ without the analysis package.
     # Every RAW1 image shares the signature, so it cannot authorize bit 4.
     response = command("ver").replace("\r", "")
-    builds = re.findall(r"^UEM identity 55454d31 firmware 001d000b build ([0-9a-f]{8}) "
-                        r"format 00000002 capabilities 000000ff$", response, re.M)
+    builds = re.findall(r"^UEM identity 55454d31 firmware ([0-9a-f]{8}) build ([0-9a-f]{8}) "
+                        r"format 00000002 capabilities ([0-9a-f]{8})$", response, re.M)
     banner = "Purdue debug monitor 1.05 - AMC502+XAUI+FMC228(1) version."
-    if (response.count("Purdue debug monitor ") != 1 or banner not in response.splitlines()
-            or response.count("UEM identity ") != 1 or len(builds) != 1
-            or not 0 < int(builds[0], 16) <= 0x7fffffff):
-        raise RuntimeError("RAW4 requires verified v29.11 firmware and monitor 1.05")
+    if (response.count("Purdue debug monitor ") == 1 and banner in response.splitlines()
+            and response.count("UEM identity ") == 1 and len(builds) == 1):
+        version, build, flags = builds[0]
+        if (version, flags) == ("001d000b", "000000ff") and 0 < int(build, 16) <= 0x7fffffff:
+            return
+        # The v30.0.0 download reports v29.14.
+        if (version, build, flags) == ("001d000e", "6b24379d", "000003ff"):
+            return
+    raise RuntimeError("RAW4 requires verified v29.11 or v30.0.0 firmware and monitor 1.05")
 
 
 def _read_raw_control(command):

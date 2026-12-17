@@ -2,6 +2,14 @@ This repository documents the Xilinx Vivado project required to run the FPGA in 
 
 For the March 2026 ghost-bunch results and downloadable paper figures, see [Mu2e ghost bunches at IPAC 2026](documentation_texts/ipac2026/README.md).
 
+## v30.0.0 · Vivado 2025.2
+
+[Download the tested bitfile and checksums](https://github.com/prebys/mu2e_UEM_firmware/releases/tag/v30.0.0). The FPGA reports **v29.14**, build `6b24379d`, monitor 1.05, format 2 and capabilities `000003ff`. The release uses the same bytes that passed 36 signal-generator acquisitions on the AMC502B. The live ADC is selected by default. On-board replay and beam operation remain untested.
+
+For a deployment manifest, use `bitfile` = `top_fmc228_pcie_v30.0.0.bit` and `uem_firmware` = `v29.14`. Use the bitfile source commit from the release checksums, the SHA-256 of your receiver and the actual programming receipt. Acquisition headers keep the identity reported by the board.
+
+Whole-file SHA-256 `655e4c6fa2096d9fca0ba85b0e22d4ca925e67868711d4b37fc28c0b5664d385`
+
 ## Offline firmware checks
 
 For the historical firmware comparison and build records, see the [reference suite](tests/baseline/README.md) and [bitfile checksums](bitfiles/checksums.json). For the current FIFO, trigger, packet and sample replay simulations, use the [candidate regression](migration/vivado-2025.2/README.md#candidate-regression).
