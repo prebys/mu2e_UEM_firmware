@@ -58,6 +58,27 @@ class CandidateTests(unittest.TestCase):
             contract["check_xci"](p)
         contract["wiring"]({p.name: p for p in files if p.suffix == ".vhd"})
 
+    def test_amc_lane_ports(self):
+        top = (self.out / f"src/hdl/{build.TOP}.vhd").read_text().lower()
+        entity = top.split(f"end {build.TOP};", 1)[0]
+        ports = re.findall(r"^\s*(amc_[tr]x\d+_[pn])\s*:\s*(in|out)\b", entity, re.M)
+        expected = [(f"amc_rx{lane}_{pin}", "in") for lane in (0, 4, 5, 6, 7) for pin in "pn"]
+        expected.extend((f"amc_tx0_{pin}", "out") for pin in "pn")
+        self.assertCountEqual(ports, expected)
+
+    def test_led_timing(self):
+        rel = "constraints/imports/timing_fmc228_pcie.xdc"
+        original = (build.SRC / rel).read_text().splitlines()
+        build.stage_timing(self.out, retarget_pcs_clock=False)
+        xdc = self.out / "src" / rel
+        staged = xdc.read_text().splitlines()
+        expected = [line for line in original if "nuled" not in line]
+        expected.append("set_false_path -to [get_ports {nuled[*]}]")
+        self.assertEqual([line for line in staged if not line.startswith("#")],
+                         [line for line in expected if not line.startswith("#")])
+        manifest = (self.out / "inputs.tsv").read_text().splitlines()
+        self.assertIn(f"xdc\t-\t{rel}\t{build.digest(xdc)}", manifest)
+
     def test_retained_products(self):
         out = self.out.parent / "retained"
         build.prepare(out, True)

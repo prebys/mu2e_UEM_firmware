@@ -21,7 +21,7 @@ def require(condition, detail):
 
 
 def bitfile(out: Path) -> Path:
-    if (out / "prune-unused-amc-tx.tcl").is_file():
+    if (out / f"{build.TOP}.bit").is_file():
         return out / f"{build.TOP}.bit"
     return out / "project/uem.runs/impl_1" / f"{build.TOP}.bit"
 
@@ -45,11 +45,15 @@ def synthesis(reports):
         build_id = "1797442437"
     elif detector == reset_only:
         build_id = "1797533579"
+    elif detector == buffered and any("hdl/uem_replay_ram.vhd" in row for row in manifest):
+        build_id = "1797535645" if any("hdl/uem_cgs.vhd" in row for row in manifest) else "1797535646"
     elif detector == buffered:
         build_id = "1797534747"
     else:
         raise ValueError("unrecognized detector, review diagnostic build ID")
     expected = {"experimental_gate_ack": "1", "use_recycled_v2": "1", "uem_build_id": build_id}
+    if any("hdl/uem_replay_ram.vhd" in row for row in manifest):
+        expected["use_sample_replay"] = "1"
     for key, value in expected.items():
         actual = set(re.findall(rf"Parameter {key} bound to: (\S+)", log))
         require(actual == {value}, f"{key} expected {value}, found {sorted(actual)}")
@@ -133,9 +137,13 @@ def gt_channels(reports):
 def ip(reports):
     data = json.loads((reports / "ip-comparison.json").read_text())
     require(data["errors"] == [], f"IP audit errors {data['errors']}")
-    require(data["ips"].keys() == audit_ip.COMPONENTS.keys(), "wrong IP inventory")
     modes = re.findall(r"^JESD mode (\S+)$", (reports.parent / "build-input.txt").read_text(), re.MULTILINE)
-    require(modes in (["native"], ["retained"]), "missing or conflicting JESD mode")
+    require(modes in (["native"], ["retained"], ["gtx"]), "missing or conflicting JESD mode")
+    inventory = set(audit_ip.COMPONENTS)
+    if modes == ["gtx"]:
+        inventory.remove(build.JESD)
+        inventory.add("uem_gtx_rx")
+    require(data["ips"].keys() == inventory, "wrong IP inventory")
     for name, entry in data["ips"].items():
         with (reports / f"{name}.tsv").open(newline="") as stream:
             props = dict(csv.reader(stream, delimiter="\t"))
@@ -147,6 +155,9 @@ def ip(reports):
             continue
         require(entry["release"] == "2025.2" and audit_ip.equal(entry["locked"], "false"),
                 f"{name} wrong version or locked")
+        if name == "uem_gtx_rx":
+            require(entry["to"] == "xilinx.com:ip:gtwizard:3.6" and str(entry["revision"]) == "18",
+                    "unexpected GTX Wizard")
         if "fifo" in name:
             require(entry["to"] == "xilinx.com:ip:fifo_generator:13.2", f"{name} unexpected IP version")
             for key, value in RESET_CONFIG.items():

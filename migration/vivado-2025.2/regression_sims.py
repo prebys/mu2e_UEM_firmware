@@ -58,6 +58,8 @@ def run_offline(output: Path, full=True, overlap_ns=24):
     phases = [] if full else ["--phase-ps", "500", "--phase-ps", "4500"]
     py = sys.executable
     jobs = {
+        "gtx": (["bash", HERE / "gtx-rx/tests/run.sh", "ghdl"],
+                {"PASS tb_phy clocks": 1, "PASS tb_adc CGS settling": 1}),
         "overlap": ([py, TESTS / "sim_recycled/overlap.py", output / "overlap",
                      "--minimum-ns", str(overlap_ns)],
                     {"PASS overlap ": 128, "PASS 39 reset spacing": 1,

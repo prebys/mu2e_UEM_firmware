@@ -32,16 +32,16 @@ class RegressionTests(unittest.TestCase):
             result = reg.verdict(mode, {i: {"status": state} for i, state in enumerate(states)})
             self.assertEqual((result[0], result[2]), (code, qualification))
 
-    def test_diagnostic_compilation_continues(self):
+    def test_failed_tests_prevent_compilation(self):
         launch = Mock(return_value=77)
         with patch.dict(os.environ, GHDL=str(self.out / "no-ghdl")), \
                 patch.object(reg.sims, "run_offline", return_value={"link": ("FAIL", "injected")}), \
                 redirect_stdout(io.StringIO()):
             code = reg.candidate(self.out, None, launch)
-        launch.assert_called_once_with(self.out, None)
+        launch.assert_not_called()
         data = json.loads((self.out / "regression/results.json").read_text())
         self.assertEqual((code, data["qualification"]), (1, "BLOCKED"))
-        self.assertEqual(data["checks"]["implementation"]["status"], "UNAVAILABLE")
+        self.assertEqual(data["checks"]["implementation"]["status"], "FAIL")
 
     def test_staged_source_and_bitfile_tampering(self):
         reg.inputs(self.out, self.out)
@@ -50,7 +50,6 @@ class RegressionTests(unittest.TestCase):
             reg.inputs(self.out, self.out)
         bit = self.out / f"{build.TOP}.bit"
         bit.write_bytes(b"image")
-        (self.out / "prune-unused-amc-tx.tcl").touch()
         reports = self.out / "reports"
         (reports / "bitstream-complete").write_text("Vivado 2025.2, JESD native")
         for name in ("products.sha256", "bitstream-result.txt"):
@@ -72,6 +71,30 @@ class RegressionTests(unittest.TestCase):
         with (self.out / "build-input.txt").open("a") as receipt:
             print("staged PCS v17 clock-group XDC", build.digest(xdc), file=receipt)
         reg.inputs(self.out, self.out)
+
+    def test_gtx_build_without_legacy_phy(self):
+        out = self.out.parent / "native-gtx"
+        build.prepare(out, False, gtx=True)
+        build.stage_timing(out, True)
+        reg.inputs(out, out)
+        self.assertEqual(len(list((out / "src").rglob("*.xci"))), 5)
+        self.assertFalse(list(out.rglob("*.dcp")))
+        self.assertFalse((out / "src/ip" / build.JESD).exists())
+        hdl = out / "src/hdl"
+        self.assertIn("entity work.uem_cgs", (hdl / "jesd204_adc.vhd").read_text())
+        card = (hdl / "fmc228_interface.vhd").read_text()
+        self.assertEqual(card.count("entity work.uem_cgs_reset"), 1)
+        self.assertEqual(card.count("reset_core => cgs_reset_core"), 2)
+        self.assertNotIn("AlignChar", (hdl / "ilas.vhd").read_text())
+        self.assertIn("use_sample_replay", (hdl / "top_fmc228_pcie.vhd").read_text())
+        for path in ("uem_cgs.vhd", "ilas.vhd", "jesd204_adc.vhd", "fmc228_interface.vhd"):
+            original = (hdl / path).read_bytes()
+            (hdl / path).write_bytes(original + b"-- changed")
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                reg.inputs(out, out)
+            (hdl / path).write_bytes(original)
+        with self.assertRaisesRegex(ValueError, "single JESD"):
+            build.prepare(out, True, gtx=True)
 
     def test_wrong_version_does_not_turn_a_tool_gap_into_a_failure(self):
         (self.out / "reports/vivado-version.txt").write_text("Vivado v2024.1")

@@ -842,6 +842,7 @@ begin
 
   -- Inject upstream of both consumers. Trigger inputs and JESD stay live.
   replay_gen : if use_sample_replay generate
+    signal stream_for_lock : std_logic := '0';
     signal stream_sync : std_logic_vector(1 downto 0) := "00";
     signal locked : std_logic;
     attribute ASYNC_REG : string;
@@ -849,16 +850,24 @@ begin
   begin
     assert experimental_gate_ack and use_recycled_v2
       report "Sample replay requires acknowledged readout and pipelined v2" severity failure;
+    -- Register the ADC admission logic before it crosses to the bus.
+    -- The bus request locks writes immediately while acknowledgement travels.
+    process (jesd204_core_clk)
+    begin
+      if rising_edge(jesd204_core_clk) then
+        stream_for_lock <= stream_enabled;
+      end if;
+    end process;
     process (busclk)
     begin
       if rising_edge(busclk) then
-        stream_sync <= stream_sync(0) & stream_enabled;
+        stream_sync <= stream_sync(0) & stream_for_lock;
       end if;
     end process;
     -- Pending covers the entire arm/disarm round trip, including the
     -- interval where the ADC has committed but the bus has yet to see it.
     locked <= config_status(3) or config_status(4) or bus_profile.buffer_csr(31)
-              or bus_profile.replay(6) or stream_sync(1);
+              or bus_profile.replay(6) or stream_requested or stream_sync(1);
     sample_source : entity work.uem_replay_ram
       port map (
         bus_clk => busclk, adc_clk => jesd204_core_clk,

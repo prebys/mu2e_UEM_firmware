@@ -33,12 +33,20 @@ class ReportTests(unittest.TestCase):
         log = self.out / "project/uem.runs/synth_1/runme.log"
         log.parent.mkdir(parents=True)
         (self.out / "inputs.tsv").write_text((build.HERE / "inputs.tsv").read_text())
-        self.assertIn("uem_build_id=1797534747 ", (build.HERE / "build.tcl").read_text())
-        for number, expected in (("1797534747", "PASS"), ("1797533579", "FAIL"), ("1797442437", "FAIL")):
+        self.assertIn("1797535645 : 1797535646", (build.HERE / "build.tcl").read_text())
+        for number, expected in (("1797535646", "PASS"), ("1797535645", "FAIL"),
+                                 ("1797534747", "FAIL"), ("1797533579", "FAIL"), ("1797442437", "FAIL")):
             log.write_text(f"Command: synth_design -top {build.TOP} -part xc7k420tffg1156-2 -verbose\n"
                            "Parameter experimental_gate_ack bound to: 1\nParameter use_recycled_v2 bound to: 1\n"
+                           "Parameter use_sample_replay bound to: 1\n"
                            f"Parameter uem_build_id bound to: {number}\n")
             self.status("synthesis", expected)
+        manifest = self.out / "inputs.tsv"
+        manifest.write_text("".join("\t".join(row) + "\n" for row in build.gtx_rows(build.rows())))
+        log.write_text(log.read_text().replace("1797442437", "1797535645"))
+        self.status("synthesis", "PASS")
+        log.write_text(log.read_text().replace("use_sample_replay bound to: 1", "use_sample_replay bound to: 0"))
+        self.status("synthesis", "FAIL")
 
     def test_timing(self):
         template = """Design State : Routed
@@ -107,7 +115,6 @@ All user specified timing constraints are met.
     def test_reapply_and_recheck(self):
         bit = self.out / f"{build.TOP}.bit"
         bit.write_bytes(b"\x00\x01X\x00\x01a\x00\x01Ab\x00\x01Bc\x00\x01Cd\x00\x01De\x00\x00\x00\x02OK")
-        (self.out / "prune-unused-amc-tx.tcl").touch()
         (self.r / "monitor.mmi").write_text("test map")
         elf = self.out / reports.ELF
         elf.parent.mkdir(parents=True)

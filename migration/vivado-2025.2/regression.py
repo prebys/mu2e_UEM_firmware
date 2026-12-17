@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run v29.12 checks offline or recheck archived evidence. build.py runs the full candidate."""
+"""Run UEM checks offline or recheck archived evidence. build.py runs the full candidate."""
 import argparse
 import json
 import os
@@ -33,7 +33,8 @@ def fingerprint():
     return {str(p.relative_to(build.ROOT)): build.digest(p)
             for directory in (build.HERE, build.ROOT / "tests")
             for p in sorted(directory.rglob("*"))
-            if p.suffix in (".py", ".sh", ".vhd", ".sv", ".tcl", ".tsv", ".txt", ".json") and p.is_file()}
+            if p.suffix in (".py", ".sh", ".vhd", ".sv", ".tcl", ".tsv", ".patch", ".txt", ".json")
+            and p.is_file()}
 
 
 def source():
@@ -57,6 +58,7 @@ def inputs(out, staged, *, archived=False):
             and f"post-route disabled TX trimming script {build.digest(hook)}\n" not in receipt):
         raise ValueError("TX trim hook differs from build receipt")
     expected = list(build.rows())
+    gtx = "JESD mode gtx" in receipt.splitlines()
     if archived:
         # Historical receipts predate e.g. detector comments. Verify against
         # the exact manifest committed for that build, never a digest supplied
@@ -68,11 +70,17 @@ def inputs(out, staged, *, archived=False):
         pinned = subprocess.check_output(["git", "show", f"{revisions[0]}:{path.as_posix()}"],
                                          cwd=build.ROOT, text=True)
         previous = [line.split("\t") for line in pinned.splitlines()]
-        # The pre-replay project omits exactly these two optional inputs.
-        legacy = [r for r in expected if r[2] not in ("hdl/replay_presets.vhd", "hdl/uem_replay_ram.vhd")]
-        if [r[:3] for r in previous] not in [[r[:3] for r in version] for version in (expected, legacy)]:
+        known = [r for r in expected if r[2] not in ("hdl/replay_presets.vhd", "hdl/uem_replay_ram.vhd")]
+        if [r[:3] for r in previous] not in [[r[:3] for r in version] for version in (expected, known)]:
             raise ValueError("different archived source selection")
         expected = previous
+    if gtx:
+        expected = build.gtx_rows(expected)
+        for name in ("wizard.tcl", "check_receivers.tcl"):
+            if build.digest(staged / name) != build.digest(build.HERE / "gtx-rx" / name):
+                raise ValueError(f"unexpected GTX script {name}")
+        if (staged / "src/ip" / build.JESD).exists() or hook.exists():
+            raise ValueError("unexpected legacy PHY or TX cleanup script")
     for original, row in zip(expected, rows, strict=True):
         role, _, name, sha = row
         if row[:3] != original[:3]:
@@ -96,7 +104,7 @@ def image(out, evidence):
     name = str(bit.relative_to(out))
     evidence["bitfile"] = {"path": str(bit), "sha256": sha, "bytes": bit.stat().st_size}
     receipt = (out / "reports/bitstream-complete").read_text().strip()
-    mode = re.findall(r"^JESD mode (native|retained)$", evidence["build_input"], re.MULTILINE)
+    mode = re.findall(r"^JESD mode (native|retained|gtx)$", evidence["build_input"], re.MULTILINE)
     if len(mode) != 1 or receipt != f"Vivado 2025.2, JESD {mode[0]}" or not bit.stat().st_size:
         raise ValueError("missing or inconsistent bitstream receipt")
     expected = f"{sha}  {name}"
@@ -205,8 +213,11 @@ def run(mode, output, *, quick=False, directory=None, compile_candidate=None):
 
     if mode == "candidate":
         check("staged", inputs, directory, directory)
-        if any(c["status"] != "PASS" for c in checks.values()):
-            print("Regression incomplete or failed. Continuing for diagnostic products only.", flush=True)
+        if any(c["status"] != "PASS" for c in checks.values()) or fingerprint() != evidence["runner_sha256"]:
+            add("implementation", "FAIL", "blocked by incomplete tests or changed inputs before synthesis")
+            evidence.update(finished=now(), result="FAIL", qualification="BLOCKED", exit_code=1)
+            save()
+            return 1
         check("implementation", compile_candidate)
         version_file = directory / "reports/vivado-version.txt"
         exe = shutil.which(os.environ.get("VIVADO", "vivado"))
