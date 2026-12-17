@@ -52,7 +52,7 @@ class CandidateTests(unittest.TestCase):
                 self.assertEqual(build.digest(self.out / "src" / rel), build.digest(src))
         self.assertEqual(list(build.rows()), expected)
         files = [p for p in (self.out / "src").rglob("*") if p.is_file()]
-        self.assertEqual(len(files), 66)
+        self.assertEqual(len(files), len(expected))
         self.assertFalse(list(self.out.rglob("*.dcp")))
         for p in (self.out / "reports/original").glob("*.xci"):
             contract["check_xci"](p)

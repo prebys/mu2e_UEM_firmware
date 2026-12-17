@@ -56,7 +56,8 @@ def prepare(out, retain):
     for name in ("fifo_generator_0", "peakhigh_fifo", "sumarea_fifo"):
         required[name].extend(["synchronization_stages", "Valid_Sense", "Use_Dout_Reset",
                                "Dout_Reset_Value", "Full_Flags_Reset_Value", "Use_Embedded_Registers",
-                               "Use_Extra_Logic", "Read_Data_Count", "Write_Data_Count"])
+                               "Use_Extra_Logic", "Read_Data_Count", "Write_Data_Count",
+                               "Enable_Safety_Circuit"])
     (originals / "required.json").write_text(json.dumps(required, indent=2) + "\n")
     if retain:
         # Only this named core may use prior output products. Read the tracked tree

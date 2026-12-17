@@ -1,4 +1,6 @@
-# UEM simulation comparison
+# Historical UEM v28 simulation comparison
+
+Use migration commit `5b920f6` to run the frozen trigger, framing and peak-area comparisons on this page. Their DUT interfaces and expected behavior predate v29.12. The current firmware suites are under `tests/sim_trigger`, `tests/sim_raw_readout`, `tests/sim_udp`, `tests/sim_recycled` and `tests/sim_link`. The crate-tested pipelined Recycled v2 overlay also has its own preserved test vectors and assertions.
 
 These benches measure trigger recognition, the handoff to event framing, and the peak and area words sent to readout. Run them against a staged candidate in a fresh output directory. All comparisons with a previous run consume saved files.
 

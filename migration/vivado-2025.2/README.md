@@ -1,60 +1,25 @@
-# UEM build candidate for Vivado 2025.2
+# UEM v29.12 on Vivado 2025.2
 
-The candidate builds a new project for `xc7k420tffg1156-2` with `top_fmc228_pcie` as its top. It takes its firmware inputs from UEM baseline `9daea7137366003c9f9bd4136867401667621ca6`. The local offline results and outstanding qualification are recorded in [FINDINGS.md](FINDINGS.md).
+This recipe builds the crate-tested, pipelined v29.12 firmware for `xc7k420tffg1156-2`, top `top_fmc228_pcie`. The firmware is pinned to `e5362db6a707fbeefb0d4760bc0c664f1f49e427` from the qualified pipeline bundle. The Vivado generics match the 2016.2 reference image, including `experimental_gate_ack=true`, `use_recycled_v2=true` and the reported build ID `6b22cb85`. The scoped monitor ELF is the same file. Use the bitfile SHA-256 to distinguish toolchain builds.
 
 ## Run
 
-Use Python 3.10+ and Git. On an authorized build host, initialize its licensed Vivado **2025.2** environment with Kintex-7 support. The launcher uses `vivado` on PATH or the executable named by `VIVADO`. From the repository root, choose a fresh output path outside any Git checkout for each invocation.
+Use Python 3.10+, Git and Vivado 2025.2 with licensed Kintex-7 support. Set `VIVADO` to its executable if it is outside PATH. Run from the repository root and choose a fresh output directory outside any checkout.
 
 ```sh
-python3 migration/vivado-2025.2/build.py /tmp/uem-native-2025.2
+python3 migration/vivado-2025.2/build.py --retain-jesd \
+    --retarget-pcs-clock --trim-unused-amc-tx /tmp/uem-v29.12-2025.2
 ```
 
-This is the all-native attempt. It starts with six UEM XCI customizations and zero generated IP products. To inspect and hash the selected inputs without running Vivado, add `--prepare-only`. Without that option, exit 77 records an absent or mismatched tool release after staging. A vendor, contract, or timing failure returns a nonzero error and leaves the work directory available for diagnosis.
+Use `--prepare-only` to verify and stage the same source inputs without invoking Vivado. The retained mode uses the original UEM JESD v3.1 checkpoint because the current JESD catalog does not support this 7-series part. The other five IPs are managed by 2025.2.
 
-AMD removed 7-series support from JESD204 PHY v4.1. A second, explicitly mixed build can retain UEM's own v3.1 PHY and upgrade the other five cores. It requires the baseline commit in local Git history. Vivado must recognize the archived XCI with its products, use its DCP, link both PHY instances and complete its ordinary IP, licensing and bitstream checks. [AMD PG198 revision history](https://docs.amd.com/r/en-US/pg198-jesd204-phy/Revision-History) · [AMD UG896 on locked IP with output products](https://docs.amd.com/r/2025.2-English/ug896-vivado-ip/Understanding-IP-States-Within-a-Project)
+`--retarget-pcs-clock` translates four pin references in the staged XDC to the corresponding 125 MHz MMCM output in PCS/PMA 17.0. The clock periods and exceptions are the same. `--trim-unused-amc-tx` reproduces 2016.2's removal of eight undriven AMC TX outputs. It verifies each port is attached only to a permanently disabled output buffer before trimming. If routed setup slack is negative, one physical optimization pass runs under the same constraints.
 
-```sh
-python3 migration/vivado-2025.2/build.py --retain-jesd /tmp/uem-retained-jesd-2025.2
-```
-
-On ExtMon, 2025.2 synthesis of the unmodified RTL stopped at
-`peakfinding.vhd:437` because the unused `count` signal has range 0 to 0 and
-decrements below zero. To reproduce the build that passed synthesis, use:
-
-```sh
-python3 migration/vivado-2025.2/build.py --retain-jesd --omit-unused-counters /tmp/uem-retained-readout-2025.2
-```
-
-The optional patch removes unused counter declarations and assignments in the
-staged copies of `peakfinding` and `peakdata_stream`. The launcher verifies the
-frozen inputs first, records the patch digest in `build-input.txt` and writes
-the effective input digests to the output's `inputs.tsv`. Both frozen
-full-payload readout scoreboards pass with this patch.
-
-The ExtMon implementation uses two additional migration options:
-
-```sh
-python3 migration/vivado-2025.2/build.py --retain-jesd --omit-unused-counters \
-    --retarget-pcs-clock --trim-unused-amc-tx /tmp/uem-extmon-2025.2
-```
-
-`--retarget-pcs-clock` corrects four pin references in the staged timing XDC.
-The 17.0 PCS/PMA moved the MMCM under `txoutclk_wiz_i/inst`. The 8 ns output
-still feeds the same user clock. The two asynchronous clock relationships
-match the 2016.2 constraints. `--trim-unused-amc-tx` restores 2016.2's
-post-opt removal of the eight undriven differential TX outputs on AMC lanes
-4 through 7. The hook requires a single permanently disabled OBUFT per port,
-with its data input tied low and its tristate input tied high. It aborts on
-any other connectivity. The launcher trims these outputs on the routed design
-and runs one post-route physical optimization pass if setup slack is negative.
-The pass changes placement or routing with the same timing constraints.
-
-The retained core has Git tree `397bef7d5389aefbbeaadca0658daf00e1f2c82e`. Its out-of-context DCP identifies Vivado 2016.2 build 1577090, the UEM part and top `jesd204_phy_1`. Its SHA-256 is `55feccba3f565d912c8daf51c7ff36f6a09425a689cda522e7268cda18b1b186`. The launcher inventories each retained file. Acceptance of that DCP in 2025.2 remains a vendor build question.
+The retained core has Git tree `397bef7d5389aefbbeaadca0658daf00e1f2c82e`. Its out-of-context DCP identifies Vivado 2016.2 build 1577090, the UEM part and top `jesd204_phy_1`. Its SHA-256 is `55feccba3f565d912c8daf51c7ff36f6a09425a689cda522e7268cda18b1b186`. The launcher inventories each retained file. Prior Vivado 2025.2 builds accepted this DCP for both JESD instances.
 
 ## Build inputs and effective settings
 
-[inputs.tsv](inputs.tsv) supplies the role, VHDL library, path relative to `vivado_project/src`, and SHA-256 for each direct input. The fresh project reads the staged copies. The 53 enabled VHDL files use `hep337dev` (51), `common` (TextUtil) and `xil_defaultlib` (top). The manifest includes both selected COE paths, the four XDCs from `constraints/imports` in project order, and the single implementation-scoped `monitor_amc502_fmc228.elf`. The three disabled VHDLs and five unscoped ELF alternatives belong to the legacy project. ELF scope is `microblaze_mcs_0`, cell `U0/microblaze_I`.
+[inputs.tsv](inputs.tsv) supplies the role, VHDL library, path relative to `vivado_project/src`, and SHA-256 for each direct input. The fresh project reads the staged copies. The 59 enabled VHDL files use `hep337dev` (57), `common` (TextUtil) and `xil_defaultlib` (top). The manifest includes both selected COE paths, the four XDCs from `constraints/imports` in project order, and the single implementation-scoped `monitor_amc502_fmc228.elf`. The three disabled VHDLs and five unscoped ELF alternatives belong to the legacy project. ELF scope is `microblaze_mcs_0`, cell `U0/microblaze_I`.
 
 | UEM customization | Legacy core | Configuration required at the target |
 | --- | --- | --- |
@@ -65,7 +30,7 @@ The retained core has Git tree `397bef7d5389aefbbeaadca0658daf00e1f2c82e`. Its o
 | peakhigh_fifo | fifo_generator 13.1 | 64 × 16384 write, 32 × 32768 read |
 | sumarea_fifo | fifo_generator 13.1 | 32 × 65536 write and read |
 
-All three FIFOs use native independent-clock block RAM, standard FIFO mode, asynchronous reset and valid flags. The unchanged VHDL selects clock sources, reset sequencing, trigger/CDC behavior, event framing and stream order. The four top-level XDCs carry the board pins and clock/exception commands. IP-generated constraints are additional inputs to implementation.
+All three FIFOs use native independent-clock block RAM, standard FIFO mode, asynchronous reset and valid flags. The launcher explicitly keeps the reset safety circuit disabled, matching the 2016.2 XCI settings across the FIFO Generator upgrade. The pinned v29.12 VHDL selects clock sources, reset sequencing, trigger/CDC behavior, event framing and stream order. The four top-level XDCs carry the board pins and clock/exception commands. IP-generated constraints are additional inputs to implementation.
 
 The Tcl selects the 2025.2 `Flow_PerfOptimized_high` synthesis and default implementation strategies, retains the legacy synthesis options where the new run exposes them, and reports the actual run properties. The original XPR referenced `single_thread_param.tcl` before synthesis, optimization and bitstream writing. That file is absent. The new project omits those hooks. One job at a time limits run concurrency. The historical hooks' effects and strategy differences require review against the run logs.
 
@@ -76,6 +41,10 @@ The Tcl selects the 2025.2 `Flow_PerfOptimized_high` synthesis and default imple
 - [audit_ip.py](audit_ip.py) reads each new XCI named by Vivado. It checks its native 2025.2 identity and part, every old user-set component parameter and the frozen interface properties, FIFO synchronizers/reset behavior, JESD mode and monitor timer/interrupt settings against both the new serialization and live properties. `ip-comparison.json` lists added, removed and changed component parameters for review, including changes to defaults. It compares upgraded port names, directions and vector bounds to the actual UEM VHDL declarations. Extra outputs are recorded for review. Incompatible ports or required values stop the run. A retained JESD is checked by archived identity and DCP hash.
 - After route, the design must have nine GTXE2 channels, complete routing, and zero error/critical-warning DRCs. The output includes I/O, clocks, clock interaction, CDC, exception coverage, timing with unconstrained paths, methodology, DRC and hierarchical utilization. Negative setup, hold or pulse-width metrics fail the launcher. Review endpoint coverage, remaining warnings and all IP deltas before qualification.
 - The generated `monitor.mmi` must map `mcs_imp/U0/microblaze_I` to placed, little-endian 128 KiB memory. After successful bitstream writing the launcher inventories XCI, DCP, MMI and bitstream digests, and records the image SHA-256 and timing metrics. The MMI proves a placement/address association. Confirmation of BRAM contents against the selected ELF and monitor execution remains part of qualification.
+
+## Earlier v28 migration evidence
+
+[FINDINGS.md](FINDINGS.md) describes the earlier v28-derived build and its simulation comparisons. Reproduce those runs from commit `5b920f6`. This v29.12 build uses the upstream RTL, including the upstream area and readout changes.
 
 ## Reference provenance
 

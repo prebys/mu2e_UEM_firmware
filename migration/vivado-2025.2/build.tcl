@@ -123,6 +123,10 @@ proc build {python mode} {
                 if {$name eq "gig_ethernet_pcs_pma_0" && [get_property CONFIG.RxGmiiClkSrc $ip] ne "TXOUTCLK"} {
                     set_property CONFIG.RxGmiiClkSrc TXOUTCLK $ip
                 }
+                if {$name in {fifo_generator_0 peakhigh_fifo sumarea_fifo}} {
+                    # FIFO Generator 13.2 changes this default, including reset latency.
+                    set_property CONFIG.Enable_Safety_Circuit false $ip
+                }
             } why]} { lappend failures "$name: $why" }
             lappend managed $name
         }
