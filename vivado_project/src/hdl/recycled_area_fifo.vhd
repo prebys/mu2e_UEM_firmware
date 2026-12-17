@@ -69,7 +69,7 @@ entity recycled_area_fifo is
     rst, wr_clk, wr_en, permit : in std_logic;
     drained : out std_logic;
     frame : in std_logic_vector(191 downto 0);
-    rd_clk, rd_en : in std_logic;
+    rd_clk, rd_en, rd_permit : in std_logic;
     valid : out std_logic;
     dout : out std_logic_vector(31 downto 0)
   );
@@ -114,7 +114,9 @@ begin
       port map (wr_clk, rst, permit, full(i), beat_valid,
                 pending(i)(191 downto 128), next_word, push(i), bank_drained(i));
     beat_valid <= '1' when beats(i) > 0 and rst = '0' else '0';
-    pop(i) <= rd_en when read_bank = i and read_reset(1) = '0' else '0';
+    -- Decode the registered request and bank together. At the end of
+    -- a quota they can both change on the final word of an area.
+    pop(i) <= rd_en and rd_permit when read_bank = i and read_reset(1) = '0' else '0';
     storage : peakhigh_fifo
       port map (
         rst => rst, wr_clk => wr_clk, full => full(i),
@@ -166,7 +168,7 @@ begin
       if read_reset(1) = '1' then
         read_bank <= 0;
         word_index <= 0;
-      elsif rd_en = '1' and empty(read_bank) = '0' then
+      elsif pop(read_bank) = '1' and empty(read_bank) = '0' then
         if word_index = 5 then
           word_index <= 0;
           read_bank <= 1 - read_bank;

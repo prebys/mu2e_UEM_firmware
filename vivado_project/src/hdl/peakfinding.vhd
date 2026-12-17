@@ -77,7 +77,7 @@ architecture Behavioral of peakfinding is
     rst, wr_clk, wr_en, permit : in std_logic;
     drained : out std_logic;
     frame : in std_logic_vector(191 downto 0);
-    rd_clk, rd_en : in std_logic;
+    rd_clk, rd_en, rd_permit : in std_logic;
     valid : out std_logic;
     dout : out std_logic_vector(31 downto 0)
   );
@@ -362,7 +362,7 @@ begin
  recycled_detector : if use_recycled_v2 generate
    signal frame : std_logic_vector(191 downto 0);
    signal height_word : std_logic_vector(63 downto 0);
-   signal height_valid, take_height, heights_drained, areas_drained, area_read : std_logic;
+   signal height_valid, take_height, heights_drained, areas_drained : std_logic;
    -- Standard independent-clock FIFO has one fewer usable word than
    -- nominal. Reserve space before staging, just as for whole areas.
    constant capacity : positive := 16383;
@@ -395,7 +395,8 @@ begin
      port map (
        rst => fifo_reset, wr_clk => clk_a, wr_en => wr_peak_sum, frame => frame,
        permit => permit, drained => areas_drained,
-       rd_clk => clk_b, rd_en => area_read, valid => sumarea_valid, dout => sumarea_data
+       rd_clk => clk_b, rd_en => sumarea_rden, rd_permit => ready_sync(1),
+       valid => sumarea_valid, dout => sumarea_data
      );
 
    process(clk_a)
@@ -442,7 +443,6 @@ begin
    end process;
    reader_ready <= ready_sync(1);
    height_read <= peakhigh_rden and ready_sync(1);
-   area_read <= sumarea_rden and ready_sync(1);
 
    -- Unused legacy debug ports. The formatter reads the two FIFOs.
    sumpeak_value <= (others => '0');
