@@ -27,8 +27,8 @@ const char *io[2][16] = { { "TCLKA", "TCLKB",
                             "FMC1_CLK2_BIDIR", "FMC1_CLK3_BIDIR" } };
 
 int main(int argc,char **argv) {
-  if ( argc < 2 ) {
-    cerr << "Usage: " << argv[0] << " <addr>" << endl;
+  if ( argc < 2 || argc > 3 || (argc == 3 && strcmp(argv[2], "--read-only") != 0) ) {
+    cerr << "Usage: " << argv[0] << " <addr> [--read-only]" << endl;
     exit(1);
   }
 
@@ -36,6 +36,9 @@ int main(int argc,char **argv) {
 
   amc502->PrintCrossbarSwitch(0);
   amc502->PrintCrossbarSwitch(1);
+  if ( argc == 3 ) {
+    return 0;
+  }
 
   map<string,int> mux[2];
   unsigned char bmux[2][16];
