@@ -1,4 +1,5 @@
 """Offline contracts for UEM's input project. Use UEM_XPR to inspect a generated project."""
+import argparse
 import hashlib
 import os
 import re
@@ -129,7 +130,7 @@ def check_xci(path):
     print(f"PASS {path.stem} {':'.join(vlnv)} ({len(fields)} interface parameters)")
 
 
-def check_monitor(item):
+def check_monitor(item, current):
     path = path_of(item)
     check(path.name == "monitor_amc502_fmc228.elf", f"Unexpected scoped ELF {path}")
     check(values(item, "ScopedToRef") == ["microblaze_mcs_0"] and
@@ -145,12 +146,18 @@ def check_monitor(item):
     for _, off, vaddr, paddr, filesz, memsz, _, _ in loads:
         check(vaddr == paddr and filesz <= memsz and off + filesz <= len(data)
               and paddr + memsz <= 131072, "ELF segment exceeds image or 128 KiB local memory")
-    banner = b"Purdue debug monitor 1.01 - AMC502+XAUI+FMC228(1) version."
+    version = b"1.05" if current else b"1.01"
+    banner = b"Purdue debug monitor " + version + b" - AMC502+XAUI+FMC228(1) version."
     check(any(banner in data[p[1]:p[1]+p[4]] for p in loads), "Expected FMC228 monitor banner in load image")
     print(f"PASS scoped MCS ELF, {len(loads)} load segments, SHA-256 {hashlib.sha256(data).hexdigest()}")
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--current", action="store_true", help="check the common v30/v31 XPR and monitor 1.05")
+    current = parser.parse_args().current
+    if not current:
+        XDC["timing_fmc228_pcie.xdc"] = "e235b8572382a1584bd2412ec1e33d7f108bb2edc9514a32e081fbd66ee16301"
     doc = ET.parse(XPR)
     config = doc.find("./Configuration/Option[@Name='Part']")
     runs = [doc.find(f".//Run[@Id='{name}']") for name in ("synth_1", "impl_1")]
@@ -193,7 +200,7 @@ def main():
     scoped = [f for f in design.findall("File") if f.attrib["Path"].endswith(".elf") and
               enabled(f, "implementation") and (values(f, "ScopedToRef") or values(f, "ScopedToCell"))]
     check(len(scoped) == 1, f"Expected one scoped implementation ELF, found {len(scoped)}")
-    check_monitor(scoped[0])
+    check_monitor(scoped[0], current)
 
 
 if __name__ == "__main__":

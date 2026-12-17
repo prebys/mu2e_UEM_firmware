@@ -1,6 +1,6 @@
 # UEM project contracts
 
-Run `run.sh` from any directory. The default is the checked-in XPR in the checkout containing the suite. Set `UEM_ROOT` to another checkout to run a frozen copy of the checks. Set `UEM_XPR` to the actual generated XPR to inspect an alternative build. The first output line identifies the file inspected.
+Use `bash tests/baseline/contracts/run.sh --current` for the shared v30/v31 source project with the four LED exceptions and monitor 1.05. The default profile checks the historical v28 timing constraints and monitor 1.01. The default is the checked-in XPR in the checkout containing the suite. Set `UEM_ROOT` to another checkout to run a frozen copy of the checks. Set `UEM_XPR` to the actual generated XPR to inspect an alternative build. The first output line identifies the file inspected.
 
 The oracle is the active input configuration at `eddc63987ef9a639c270f6837a61d989cdd60aac`. The checks follow the source and constraint sets selected by the synthesis and implementation runs. XDC digests cover the ordered commands after whitespace and full-line comments are removed. These detect edits to placement, clock periods, waveforms, generated clocks, exceptions and their endpoint expressions. An equivalent Tcl rewrite can trigger a difference. Inspect the changed queries in the routed design before accepting it.
 
