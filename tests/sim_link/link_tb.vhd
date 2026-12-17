@@ -365,14 +365,16 @@ begin
       poke(status, bits(4));
       setting(gate, 126);
 
-      for test in 0 to 5 loop
+      for test in 0 to 6 loop
         if test < 4 then
           setting(control, test+64);
         elsif test = 4 then
           setting(control, 0);
-          poke(upload, bits(2));
-          check(upload, x"52000021");
-          poke(control, bits(66));
+          poke(upload, bits(63));
+          check(upload, x"520003f1");
+          check(x"cf0000d4", zero);
+          check(x"cf0000d8", zero);
+          poke(control, bits(127));
           settled(bits(36));
           check(control, zero);
           poke(status, bits(4));
@@ -392,10 +394,25 @@ begin
           hread(line_in, expected_crc);
           check(crc, expected_crc);
           poke(crc, expected_crc);
-          check(upload, x"52100020");
-          setting(control, 66);
+          check(upload, x"521003f0");
+          check(x"cf0000d4", bits(15));
+          check(x"cf0000d8", x"80000000");
+          setting(control, 127);
+        elsif test = 5 then
+          -- Run through the blank and into the PMT preset. Observe the
+          -- second half of the gate without resetting the peak timebase.
+          setting(control, 0);
+          setting(gate, 254);
+          setting(raw, 0);
+          setting(x"cf0000a0", 128);
+          setting(raw, 16#11#);
+          setting(control, 64);
         else
           setting(control, 0);
+          setting(gate, 126);
+          setting(raw, 0);
+          setting(x"cf0000a0", 0);
+          setting(raw, 16#11#);
         end if;
 
         if test = 0 then

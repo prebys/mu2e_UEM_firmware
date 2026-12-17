@@ -164,13 +164,14 @@ def replay_packets():
     # An independent upload has a tied minimum split across a quartet boundary.
     custom = [16 + i % 29 for i in range(512)]
     custom[68:76] = [-600, -900, -1300, -1901, -1901, -1400, -1000, -600]
-    patterns.extend([custom, None])
+    patterns.extend([custom, patterns[1], None])
     reference.extend(
         [
             {
                 "heights": [(71, -1901, None)],
                 "areas": [(60, 100, 71, -1901, sum(custom[60:100]), sum(custom[60:72]), None)],
             },
+            reference[1],
             {"heights": [], "areas": []},
         ]
     )
@@ -181,19 +182,23 @@ def replay_packets():
         print(f"{zlib.crc32(blob):08x}", file=f)
 
     for index, (pattern, ref) in enumerate(zip(patterns, reference, strict=True), 1):
-        raw = [0x52415734, 128 << 16 | 15, 0]
+        # In gate 6 only, the PMT begins after a complete blank slot.
+        first = 128 if index == 6 else 0
+        raw = [0x52415734, 128 << 16 | 15, first]
         for ch in range(4):
             samples = [
                 256 * ((8 + t % 8) * (2 * ch + 1)) + 64 * ch - 384 + 16 * lane
                 for t in range(128)
                 for lane in range(4)
             ]
+            if first:
+                samples = [32] * 512
             if ch == 3 and pattern is not None:
                 samples = pattern
             raw.extend(struct.unpack("<256I", struct.pack("<512h", *samples)))
         raw.append(0xFEFEFEFE)
         heights = [
-            ([0x40000000 | (pos % 4) << 28 | (pos // 4 + 2), val & 0xFFFF], [])
+            ([0x40000000 | (pos % 4) << 28 | (first + pos // 4 + 2), val & 0xFFFF], [])
             for pos, val, _ in ref["heights"]
         ]
         areas = [
@@ -203,9 +208,9 @@ def replay_packets():
                     0x11110000 | (val & 0xFFFF),
                     full & 0xFFFFFFFF,
                     part & 0xFFFFFFFF,
-                    low // 4 + 2,
-                    start // 4 + 2,
-                    stop // 4 + 2,
+                    first + low // 4 + 2,
+                    first + start // 4 + 2,
+                    first + stop // 4 + 2,
                 ],
             )
             for start, stop, low, val, full, part, _ in ref["areas"]

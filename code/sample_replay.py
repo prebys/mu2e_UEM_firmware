@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Upload one 512-sample signed i16le waveform or select a slot on the replay candidate.
+"""Upload 1 to 64 consecutive 512-sample i16le slots or select the start of a replay gate.
 
 No command starts a stream, changes the trigger, or changes the gate. Slot
 contents are volatile. Upload and arming are separate, verified operations.
@@ -23,13 +23,18 @@ STATUS = 0xCF0000C4
 LOW = 0xCF0000C8
 HIGH = 0xCF0000CC
 CRC = 0xCF0000D0
+READY_LOW = 0xCF0000D4
+READY_HIGH = 0xCF0000D8
+SLOTS = 64
+SLOT_BYTES = 1024
+ENABLE = 0x40
 STREAM = 0xC1000070
 BANNER = "Purdue debug monitor 1.05 - AMC502+XAUI+FMC228(1) version."
 
 
 def image_words(blob):
     """Return 256 alternating low/high writes in time order, preserving every bit."""
-    if len(blob) != 1024:
+    if len(blob) != SLOT_BYTES:
         raise ValueError("Expected 512 signed little-endian 16-bit transport samples")
     return [(HIGH if i % 2 else LOW, value) for i, (value,) in enumerate(struct.iter_unpack("<I", blob))]
 
@@ -59,7 +64,7 @@ def verify_board(command, build):
         raise ValueError("An assigned 31-bit build ID is required")
     reply = command("ver", trace=False).replace("\r", "")
     identity = (
-        f"UEM identity 55454d31 firmware 001d000d build {build:08x} format 00000002 capabilities 000001ff"
+        f"UEM identity 55454d31 firmware 001d000e build {build:08x} format 00000002 capabilities 000003ff"
     )
     if (
         reply.count("Purdue debug monitor ") != 1
@@ -67,7 +72,7 @@ def verify_board(command, build):
         or reply.count("UEM identity ") != 1
         or identity not in reply.splitlines()
     ):
-        raise RuntimeError("Expected the specified v29.13 replay build and monitor 1.05")
+        raise RuntimeError("Expected the specified v29.14 replay build and monitor 1.05")
     if read(command, STATUS) >> 24 != 0x52:
         raise RuntimeError("Missing replay register signature")
 
@@ -78,17 +83,29 @@ def check_stopped(command):
         raise RuntimeError("Gate, reset or stream still active")
 
 
+def ready_mask(command):
+    return read(command, READY_LOW) | (read(command, READY_HIGH) << 32)
+
+
+def validate_range(slot, count):
+    if type(slot) is not int or slot < 0 or count < 1 or slot + count > SLOTS:
+        raise ValueError("Replay must fit within slots 0..63 without wrapping")
+
+
 def select(command, slot):
-    if slot is not None and (type(slot) is not int or slot not in range(4)):
-        raise ValueError("Slot must be 0..3")
-    check_stopped(command)
-    mode = 0 if slot is None else 4 + slot
     if slot is not None:
-        status = read(command, STATUS)
-        if status & 7 or not status & (0x100 << slot):
-            raise RuntimeError("Busy, failed or incomplete upload")
-        if not 1 <= read(command, GATE) <= 126:
-            raise RuntimeError("Replay requires 1..126 gate ticks, 126 for the entire image")
+        validate_range(slot, 1)
+    check_stopped(command)
+    mode = 0 if slot is None else ENABLE | slot
+    if slot is not None:
+        ticks = read(command, GATE)
+        if not 1 <= ticks <= 8190:
+            raise RuntimeError("Replay requires 1..8190 gate ticks")
+        count = 1 + (ticks + 1) // 128  # last valid quartet is ticks + 1
+        validate_range(slot, count)
+        needed = ((1 << count) - 1) << slot
+        if read(command, STATUS) & 7 or ready_mask(command) & needed != needed:
+            raise RuntimeError("Busy, failed or incomplete upload in the requested range")
     write(command, MODE, mode)
     if wait_idle(command, CONFIG, 8) & 0x30 or read(command, MODE) != mode:
         raise RuntimeError("Mode change rejected or readback mismatch")
@@ -107,33 +124,54 @@ def abort(command):
         raise RuntimeError("Upload abort not confirmed")
 
 
-def upload(command, slot, blob):
-    if type(slot) is not int or slot not in range(4):
-        raise ValueError("Slot must be 0..3")
+def upload_slot(command, slot, blob):
+    """Commit a single slot only after its 256 half-words and CRC have verified."""
     words = image_words(blob)
+    validate_range(slot, 1)
     require_disarmed(command)
     if read(command, STATUS) & 1:
         raise RuntimeError("Incomplete transfer, abort explicitly before retry")
     crc = zlib.crc32(blob)
     write(command, STATUS, slot)
+    base = 0x52000000 | (slot << 4)
     for index, (address, value) in enumerate(words):
-        # A monitor round trip is normally much longer than 32 bus cycles.
         status = wait_idle(command, STATUS, 2)
-        if (status & 0xFFFFF0FF) != (0x52000001 | slot << 6 | index << 12) or status & (0x100 << slot):
-            raise RuntimeError(f"Upload rejected before half {index}, check slot and status")
+        if status != (base | 1 | index << 12):
+            raise RuntimeError(f"Upload rejected at slot {slot}, half {index}")
         write(command, address, value)
-    status = wait_idle(command, STATUS, 2)
-    if status & 0xFFFFF0FF != (0x52100001 | slot << 6) or read(command, CRC) != crc:
-        raise RuntimeError("Upload length or CRC mismatch, slot left invalid")
+    full = base | (256 << 12)
+    if wait_idle(command, STATUS, 2) != full | 1 or read(command, CRC) != crc:
+        raise RuntimeError(f"Length or CRC mismatch on slot {slot}, slot left invalid")
     write(command, CRC, crc)
-    final = read(command, STATUS)
-    if (
-        final & 0xFFFFF0FF != (0x52100000 | slot << 6)
-        or not final & (0x100 << slot)
-        or read(command, MODE) != 0
-    ):
-        raise RuntimeError("Commit or disarmed state not confirmed")
-    return {"slot": slot, "crc32": f"{crc:08x}", "sha256": hashlib.sha256(blob).hexdigest()}
+    if read(command, STATUS) != full or not ready_mask(command) & (1 << slot) or read(command, MODE) != 0:
+        raise RuntimeError(f"Commit or disarmed state not confirmed on slot {slot}")
+    return f"{crc:08x}"
+
+
+def slot_count(slot, blob):
+    count, remainder = divmod(len(blob), SLOT_BYTES)
+    if remainder:
+        raise ValueError("Supply complete 512-sample slots. Pad the last slot with the desired pedestal.")
+    validate_range(slot, count)
+    return count
+
+
+def upload(command, slot, blob):
+    # Validate the complete extent before overwriting any previous waveform.
+    count = slot_count(slot, blob)
+    checksums = []
+    for i in range(count):
+        image = blob[i * SLOT_BYTES : (i + 1) * SLOT_BYTES]
+        checksums.append(upload_slot(command, slot + i, image))
+    return {
+        "slot": slot,
+        "slots": count,
+        "samples": len(blob) // 2,
+        "full_gate_ticks": count * 128 - 2,
+        "slot_crc32": checksums,
+        "crc32": f"{zlib.crc32(blob):08x}",
+        "sha256": hashlib.sha256(blob).hexdigest(),
+    }
 
 
 def main():
@@ -142,14 +180,14 @@ def main():
     actions = parser.add_subparsers(required=True, dest="action")
     for action in ("status", "disarm", "abort"):
         actions.add_parser(action)
-    actions.add_parser("arm").add_argument("slot", type=int, choices=range(4))
+    actions.add_parser("arm").add_argument("slot", type=int, choices=range(SLOTS), metavar="SLOT")
     load = actions.add_parser("upload")
-    load.add_argument("slot", type=int, choices=range(4))
+    load.add_argument("slot", type=int, choices=range(SLOTS), metavar="SLOT")
     load.add_argument("file", type=Path)
     args = parser.parse_args()
     if args.action == "upload":
         blob = args.file.read_bytes()
-        image_words(blob)
+        slot_count(args.slot, blob)
     with open_monitor() as command:
         verify_board(command, args.build)
         result = {"build": f"{args.build:08x}", "action": args.action, "channel": 4}
@@ -161,7 +199,8 @@ def main():
             select(command, getattr(args, "slot", None))
         mode = read(command, MODE)
         result.update(
-            source=f"slot-{mode & 3}" if mode & 4 else "live",
+            source=f"slot-{mode & 63}" if mode & ENABLE else "live",
+            ready=f"{ready_mask(command):016x}",
             gate_ticks=read(command, GATE),
             status=f"{read(command, STATUS):08x}",
         )
