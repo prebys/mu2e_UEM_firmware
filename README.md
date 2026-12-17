@@ -2,6 +2,14 @@ This repository documents the Xilinx Vivado project required to run the FPGA in 
 
 For the March 2026 ghost-bunch results and downloadable paper figures, see [Mu2e ghost bunches at IPAC 2026](documentation_texts/ipac2026/README.md).
 
+## Vivado 2025.2 migration
+
+[Download v31.0.0](https://github.com/prebys/mu2e_UEM_firmware/releases/tag/v31.0.0) · [Compare v30.0.0 with v31.0.0](https://github.com/prebys/mu2e_UEM_firmware/compare/v30.0.0...v31.0.0) · [Build and test instructions](migration/vivado-2025.2/README.md)
+
+The 2025.2 build uses a native eight-lane GTX receiver and updated IP. It keeps the v30 application logic, including the detector, replay memory, trigger and FIFO recovery. The AMC502B completed 36 signal-generator acquisitions with the live ADC. On-board replay and beam operation remain untested. Routed setup passed by 2 ps.
+
+To run the full offline migration checks, choose an unused output directory outside the checkout and run `python3 -B migration/vivado-2025.2/regression.py offline /var/tmp/uem-regression`.
+
 ## Vivado 2016.2 firmware baseline
 
 [Download v30.0.0 and its checksums](https://github.com/prebys/mu2e_UEM_firmware/releases/tag/v30.0.0). This build combines the pipelined peak detector, FIFO recovery, RAW4 and input 4 replay using the original JESD PHY. Replay is disabled by default. This prerelease met constrained timing with 132 ps of setup margin. Live testing of this bitfile remains open. Review the asynchronous FIFO reset and clock crossing warnings in the release notes before hardware qualification.
