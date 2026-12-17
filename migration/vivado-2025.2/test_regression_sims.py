@@ -1,6 +1,7 @@
 """Exercise the simulation runner without HDL tools or generated products."""
 import json
 import os
+import runpy
 import sys
 import tempfile
 import unittest
@@ -49,7 +50,19 @@ class SimulationTests(unittest.TestCase):
                 self.assertEqual(checks["overlap"][0], "PASS")
                 calls = [c for c in run.call_args_list if c.args[1] == "overlap"]
                 self.assertEqual(len(calls), 1)
-                self.assertEqual(calls[0].args[3], {"PASS overlap ": 32, "PASS 39 reset spacing": 1})
+                self.assertEqual(calls[0].args[3], {"PASS overlap ": 128, "PASS 39 reset spacing": 1,
+                                                   "PASS capacity 16383 heights 10922 areas": 1})
+
+    def test_xsim_recovery_requires_eight_distinct_phases(self):
+        parse = runpy.run_path(str(sims.TESTS / "sim_compare/fifo/run.py"))["recovery_cycles"]
+        rows = [f"FIFO_RECOVERY_PASS phase_ps={ps} cold=20 occupied=19 rearmed=60"
+                for ps in range(500, 8000, 1000)]
+        log = "\n".join(rows)
+        self.assertEqual(parse(log)[7500]["rearmed"], 60)
+        for broken in ("\n".join(rows[1:]), log + "\n" + rows[0], log.replace("=60", "=61"),
+                       log.replace("=20", "=0"), log.replace("cold=", "lost=")):
+            with self.assertRaises(ValueError):
+                parse(broken)
 
     def test_xsim_results_must_match_candidate_ip(self):
         inputs = {}

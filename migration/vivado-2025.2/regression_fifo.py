@@ -198,7 +198,7 @@ def summarize(out, full):
     return results
 
 
-# Detector timing is measured at the producer, before FULL can mask a hit.
+# Detector timing is measured at the producer, before recovery staging.
 # The two lists give height_valid and area_valid offsets in ADC clocks from
 # the first quartet. Guard these independently of the FIFO pin timing.
 BOUNDARY = {
@@ -208,12 +208,14 @@ BOUNDARY = {
     "early-51": ([22], [28]),
     "early-52": ([23], [28]),
     "both-banks": ([22, 33], [33, 37]),
+    "dense": ([*range(22, 29, 2), *range(39, 46, 2), *range(56, 103, 2), 113],
+              [39, 56, 113, 124]),
     "quiet-rearm": ([], []),
 }
 ADC = 4000
 
 
-def overlap_trace(log, minimum, rearm_ticks=0):
+def overlap_trace(log, minimum, rearm_ticks=0, full_ps=0):
     events = re.findall(r"\b(GATE_START|HEIGHT_VALID|AREA_VALID) (\d+) (\d+)", log.read_text())
     rows = pulses(log, control=True)
     delay = 0
@@ -226,6 +228,8 @@ def overlap_trace(log, minimum, rearm_ticks=0):
         rows = [r for i, r in enumerate(rows) if i % 6 >= 3]
         if any(r["width"] != 8 * ADC or "width" in violations(r) for r in clears):
             raise ValueError(f"{log.name}: missing recovery clear")
+        if any(r["read"] is not None or r["write"] is not None or r["blocked"] for r in clears):
+            raise ValueError(f"{log.name}: accessed FIFO during rapid clear")
         if any(r["gap"] != GAP for r in rows):
             raise ValueError(f"{log.name}: expected 48 ns from release to deferred reset")
         delay = GAP - rearm_ticks * ADC
@@ -242,8 +246,8 @@ def overlap_trace(log, minimum, rearm_ticks=0):
             observed = [int(t) - start for name, n, t in events if name == event and int(n) == gate]
             if observed != [tick * ADC for tick in ticks]:
                 raise ValueError(f"{label}: {event} at {observed} ps, expected ticks {ticks}")
-        # Area serialization takes one additional cycle to present the first
-        # beat. A second independent area must exercise the alternate bank.
+        # First source word at each queue input. Each area needs a
+        # serializer tick. A second area exercises the alternate bank.
         writes = {"peakhighfifo_imp": heights[:1],
                   "banks(0)": [t + 1 for t in areas[:1]],
                   "banks(1)": [t + 1 for t in areas[1:]]}
@@ -252,13 +256,24 @@ def overlap_trace(log, minimum, rearm_ticks=0):
             if len(pins) != 1:
                 raise ValueError(f"{label}: expected exactly one {part}")
             row = pins[0]
-            row.update(run=log.stem, case=case, first_sample=start)
+            row.update(run=log.stem, case=case, first_sample=start, full_ps=full_ps)
             if (row["start"] != start + delay or row["width"] != group[0]["width"]
                     or row["width"] < minimum or "width" in violations(row)):
                 raise ValueError(f"{label}: wrong reset at {part}")
-            write = None if row["write"] is None else row["write"] + row["width"] + delay
-            if write != (ticks[0] * ADC if ticks else None) or row["blocked"]:
-                raise ValueError(f"{label}: {part} unexpected or blocked first write at {write} ps")
+            # The queue adds one tick before a word is available. Assert
+            # WR_EN at the first opportunity after BOTH guard and FULL.
+            expected_write = None
+            if ticks:
+                available = (ticks[0] + 1) * ADC - delay - row["width"]
+                expected_write = max(available, GUARD, full_ps)
+            if row["write"] != expected_write or row["blocked"]:
+                raise ValueError(f"{label}: {part} unexpected or blocked first write "
+                                 f'{row["write"]} ps, expected {expected_write} ps')
+            # An empty bank 0 keeps the reader from switching to bank 1.
+            should_read = part != "banks(1)" or bool(areas)
+            if (row["read"] is not None) != should_read or (
+                    should_read and row["read"] < max(GUARD, full_ps)):
+                raise ValueError(f"{label}: {part} missing or unsafe read at {row['read']} ps")
     return rows
 
 
@@ -269,29 +284,31 @@ def overlap(out):
     native, trial, rearmed = [], [], []
     for phase in range(500, 8000, 1000):
         actual = overlap_trace(directory / f"{phase}-0.log", RECOMMENDED)
-        extended = overlap_trace(directory / f"{phase}-{RECOMMENDED // 1000}.log", RECOMMENDED)
-        for a, b in zip(actual, extended, strict=True):
-            if (a["gate"], a["pin"], a["start"], max(a["width"], RECOMMENDED)) != (
-                    b["gate"], b["pin"], b["start"], b["width"]):
-                raise ValueError(f"overlap changed gate timing or reset at {a['run']} gate {a['gate']}")
         native.extend(actual)
-        trial.extend(extended)
-        for gap in (9, 1):
-            rearmed.extend(overlap_trace(directory / f"{phase}-rearm-{gap}.log", RECOMMENDED, gap))
-    save_rows(out / "overlap-pins.tsv", native + trial + rearmed)
-    first = min(r["write"] for r in trial if r["write"] is not None)
-    rapid = min(r["write"] for r in rearmed if r["write"] is not None)
-    # Preserve the measured lead time, independently of the vendor limits.
-    floor = 22 * ADC - RECOMMENDED
+        for ns in (20, 24, 72, 80, 272):
+            path = directory / f"{phase}-{RECOMMENDED // 1000}-full-{ns}.log"
+            extended = overlap_trace(path, RECOMMENDED, full_ps=ns * 1000)
+            # The bench starts the next gate after packet completion.
+            # Only a stall beyond the guard may delay it. Dense gates
+            # outlast even that stall. Check every gate-relative tick above.
+            extra = max(0, ns * 1000 - GUARD)
+            for a, b in zip(actual, extended, strict=True):
+                earlier = list(BOUNDARY)[:a["gate"] - 1]
+                shift = extra * sum(case != "dense" for case in earlier)
+                if (a["gate"], a["pin"], a["start"] + shift, a["width"]) != (
+                        b["gate"], b["pin"], b["start"], b["width"]):
+                    raise ValueError(f"changed gate timing or reset at {path.name} gate {a['gate']}")
+            trial.extend(extended)
+            for gap in (9, 1):
+                path = directory / f"{phase}-rearm-{gap}-full-{ns}.log"
+                rearmed.extend(overlap_trace(path, RECOMMENDED, gap, ns * 1000))
+    rows = native + trial + rearmed
+    save_rows(out / "overlap-pins.tsv", rows)
     return {
-        "overlap_timing": ("PASS" if first >= floor else "FAIL",
-                           ("8 phases, first height 88 ns, area 112 ns, area write 116 ns. "
-                           f"Trial reset >=24 ns, modeled FULL 20 ns, {first/1000:g} ns to first enable "
-                           f"after release (floor {floor/1000:g} ns)")),
-        "overlap_rearm": ("PASS" if rapid >= 5 * ADC else "FAIL",
-                          f"4/36 ns clear-to-sample spacing, shortest release-to-write {rapid/1000:g} ns"),
-        # Score only real RTL enables against the existing access policy.
-        # The reader's request time here is synthetic. FMC read timing is
-        # checked separately by sim_link and sim_recovery.
-        "overlap_write": access_summary(native + rearmed, "write"),
+        "overlap_timing": ("PASS", ("8 phases, first height 88 ns and area 112 ns, "
+                           "33 ordered heights and 4 areas in dense gate, FULL 20/24/72/80/272 ns")),
+        "overlap_rearm": ("PASS", ("4/36 ns clear-to-sample spacing, 48 ns reset gap, "
+                          "first writes deferred to max(240 ns, FULL release)")),
+        "overlap_write": access_summary(rows, "write"),
+        "overlap_read": access_summary(rows, "read"),
     }

@@ -23,6 +23,17 @@ def boundary_cases():
     x[49:57] = [-2048] + [-768] * 7
     x[89:93] = [-896] * 3 + [-2176]
     yield "both-banks", x, records(x, [(40, 80, [49]), (84, 96, [92])]), -100, False
+    # Distinct depths expose lost, reordered and duplicate records. The
+    # first 13 heights and two areas precede the ordinary guard boundary.
+    # Tick 66 adds a height as the first buffered words start draining.
+    x = [0] * 480
+    windows = [(40, 104, list(range(49, 74, 8))),
+               (108, 172, list(range(117, 142, 8))),
+               (176, 400, list(range(185, 370, 8))),
+               (404, 444, [413])]
+    for i, p in enumerate(p for _, _, group in windows for p in group):
+        x[p:p+8] = [-2048 - 16*i] + [-768] * 7
+    yield "dense", x, records(x, windows), -100, False
     yield "quiet-rearm", [0] * 96, ([], []), -100, False
 
 
@@ -32,9 +43,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--minimum-ns", type=int, required=True)
-    # Five write clocks approximate FULL recovery (PG057 p. 131).
-    # Inject a longer stall to test that the scoreboard catches a lost hit.
-    parser.add_argument("--recovery-ns", type=int, default=20)
+    # Retain the old model, both reproductions of lost records, the
+    # archived long-reset observation (20 clocks), and a post-guard stall.
+    parser.add_argument("--recovery-ns", type=int, action="append")
     args = parser.parse_args()
     out = args.output.resolve()
     out.mkdir()
@@ -49,9 +60,13 @@ def main():
     for phase in range(500, 8000, 1000):
         # Test the observed 36 ns rapid rearm and a synthetic 4 ns gap.
         # Drive the native reset controller in both recovery scenarios.
-        for width, gap in ((0, 0), (args.minimum_ns, 0), (0, 9), (0, 1)):
+        trials = [(0, 0, 0)]
+        for delay in args.recovery_ns or (20, 24, 72, 80, 272):
+            trials.extend([(args.minimum_ns, 0, delay), (0, 9, delay), (0, 1, delay)])
+        for width, gap, recovery in trials:
             name = f"{phase}-{width}" if not gap else f"{phase}-rearm-{gap}"
-            recovery = args.recovery_ns if width or gap else 0
+            if recovery:
+                name += f"-full-{recovery}"
             print(f"Run {name}, modeled FULL {recovery} ns", flush=True)
             with (out / f"{name}.log").open("w") as log:
                 subprocess.run([ghdl, "-r", *flags, "overlap_tb", f"-gminimum_ns={width}",
@@ -59,12 +74,19 @@ def main():
                                 "--assert-level=error", "--ieee-asserts=disable-at-0"],
                                stdout=log, cwd=out, check=True)
             verify(out, cases, expected)
-            # Three FIFOs, each with an extra clear in the rearm runs.
+            # With a stall longer than the 48 ns rearm gap, FULL stays
+            # high across both pulses. The second release restarts its timer.
             if recovery:
                 ready = (out / f"{name}.log").read_text().count(f"FULL_READY {recovery}\n")
-                assert ready == len(cases) * (6 if gap else 3), f"{name}: {ready} FULL releases"
+                assert ready == len(cases) * (6 if gap and recovery <= 48 else 3), f"{name}: {ready} FULL releases"
             (out / "readout.hex").rename(out / f"{name}.hex")
             print(f"PASS overlap {name} exact readout for {len(cases)} gates")
+
+    # Bind synthetic saturation sources only after the actual detector
+    # sweep. Keep the same serializer, staging queues and formatter.
+    subprocess.run([ghdl, "-a", *flags, HERE / "capacity_tb.vhd"], cwd=out, check=True)
+    subprocess.run([ghdl, "-r", *flags, "capacity_tb", "--assert-level=error",
+                    "--ieee-asserts=disable-at-0"], cwd=out, check=True)
 
 
 if __name__ == "__main__":

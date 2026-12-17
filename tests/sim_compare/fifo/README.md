@@ -32,7 +32,9 @@ release, compiler arguments, diagnostics and scoreboard results.
 | peakhigh_fifo | 64 × 16,384 | 32 | Upper 32 bits first, then lower 32 bits |
 | sumarea_fifo | 32 × 65,536 | 32 | One 32-bit output for each write |
 
-The write clock period is 4 ns. The read clock has an 8.5 ns period and a
+Eight additional `peakhigh_fifo` instances exercise 4 ns write and 8 ns read periods at offsets from 500 to 7500 ps in 1000 ps steps. Each checks a 24 ns cold reset, reset of an occupied queue, and rearm with 48 ns between pulses. The first write enable rises 240 ns after release. The scoreboard rejects a lingering FULL, stale data, swapped halves, missing words or extra words. Inspect `recovery_wr_cycles_by_phase_ps` in `results.json` for the first write-clock observation of FULL low for each case. The runner requires all eight phase markers.
+
+For the original long-reset control, the write clock period is 4 ns. The read clock has an 8.5 ns period and a
 1.25 ns start offset. After an initial reset, each FIFO accepts 13 writes.
 Reset is then asserted again while those words remain queued. The test checks
 that empty reads produce no valid output, fills to the first full indication,

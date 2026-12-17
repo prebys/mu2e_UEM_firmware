@@ -104,20 +104,26 @@ class RegressionTests(unittest.TestCase):
         # A correct write alone must not hide an early producer pulse.
         log = self.out / "trial.log"
         events = ["GATE_START 1 1000", "HEIGHT_VALID 1 89000", "AREA_VALID 1 113000"]
-        for part, when in (("peakhighfifo_imp", 89000), ("banks(0)", 117000), ("banks(1)", None)):
+        for part, when in (("peakhighfifo_imp", 265000), ("banks(0)", 265000), ("banks(1)", None)):
             events += [f"FIFO_PIN {part} 1000 assert", f"FIFO_PIN {part} 25000 release 6 3"]
             if when:
                 events.append(f"FIFO_PIN {part} {when} write")
+            events.append(f"FIFO_PIN {part} 320000 read")
         good = "\n".join(events)
         with patch.object(fifo, "BOUNDARY", {"early-49": ([22], [28])}):
             log.write_text(good)
             self.assertEqual(len(fifo.overlap_trace(log, 24000)), 3)
+            with self.assertRaisesRegex(ValueError, "first write"):
+                fifo.overlap_trace(log, 24000, full_ps=272000)
             for old, new, why in (("HEIGHT_VALID 1 89000", "HEIGHT_VALID 1 85000", "HEIGHT_VALID"),
                                   ("AREA_VALID 1 113000", "AREA_VALID 1 109000", "AREA_VALID"),
                                   ("GATE_START 1 1000", "GATE_START 1 5000", "GATE_START"),
                                   ("25000 release", "21000 release", "wrong reset"),
                                   ("release 6 3", "release 6 0", "wrong reset"),
-                                  ("FIFO_PIN peakhighfifo_imp 89000 write", "", "first write"),
+                                  ("FIFO_PIN peakhighfifo_imp 265000 write", "", "first write"),
+                                  ("265000 write", "264999 write", "first write"),
+                                  ("265000 write", "269000 write", "first write"),
+                                  ("320000 read", "264999 read", "unsafe read"),
                                   ("banks(1)", "banks(0)", "expected exactly")):
                 log.write_text(good.replace(old, new))
                 with self.assertRaisesRegex(ValueError, why):

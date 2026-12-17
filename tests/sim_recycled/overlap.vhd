@@ -25,7 +25,7 @@ begin
   fifo_reset <= original or extension;
 
   -- Measure from the first sampled quartet, independently of the reset.
-  -- Observe the detector BEFORE the height FULL mask and area serializer.
+  -- Observe the detector BEFORE the height queue and area serializer.
   -- Checking FIFO writes alone could miss an early result that was dropped.
   process(clk, height_valid, area_valid)
     variable last_valid : std_logic := '0';

@@ -40,6 +40,7 @@ begin
     variable row, packet : line;
     variable quartet : std_logic_vector(63 downto 0);
     variable groups, level, quota, abort_gate : integer;
+    variable header_cycle : natural;
   begin
     wait for 40 ns;
     wait until falling_edge(adc_clk);
@@ -74,13 +75,29 @@ begin
         wait for 16 ns;
         clear <= '0';
       end if;
-      -- Let the final cut and FIFO writes retire before requesting data.
+      -- Keep the original early, one-clock request. It may now arrive
+      -- while the detector tail or FIFO guard is still outstanding.
       wait for 64 ns;
       wait until falling_edge(read_clk);
       request <= '1';
-      for cycle in 1 to 8*quota+32 loop
+      header_cycle := 0;
+      -- Allow up to 40 clocks to the header for rapid rearm plus the
+      -- 272 ns injected FULL stall. Bound packet service separately.
+      for cycle in 1 to 40 loop
         wait until falling_edge(read_clk);
         request <= '0';
+        if valid = '1' then
+          header_cycle := cycle;
+          hwrite(packet, data);
+          exit;
+        end if;
+        assert done /= '1' report "done before header" severity failure;
+      end loop;
+      assert header_cycle > 0 report "lost request or stalled FIFO recovery" severity failure;
+      report "HEADER_CYCLE " & integer'image(header_cycle);
+      -- Preserve the original bound after the two request/header clocks.
+      for cycle in 3 to 8*quota+32 loop
+        wait until falling_edge(read_clk);
         if valid = '1' then hwrite(packet, data); end if;
         exit when done = '1';
       end loop;
