@@ -60,6 +60,20 @@ begin
     port map (rst, wr_clk, queue_full, din, wr_en, rd_clk, empty, valid, dout, rd_en);
   busy <= '1' when rst = '1' else '0' after full_delay;
   full <= queue_full when full_delay = 0 ns else queue_full or busy;
+  -- Check FULL at the interface seen by the producer. Counting these
+  -- edges in the runner also detects an accidentally unbound model.
+  process(rst, full)
+    variable released : time := 0 ns;
+  begin
+    if falling_edge(rst) then
+      released := now;
+      if full_delay > 0 ns then assert full = '1' severity failure; end if;
+    end if;
+    if falling_edge(full) and full_delay > 0 ns then
+      assert now - released = full_delay report "FULL delay mismatch" severity failure;
+      report "FULL_READY " & integer'image((now - released) / 1 ns);
+    end if;
+  end process;
   process(wr_clk)
   begin
     if rising_edge(wr_clk) and full_delay > 0 ns and busy = '1' then
@@ -69,12 +83,12 @@ begin
 end architecture;
 
 entity overlap_tb is
-  generic (minimum_ns, recovery_ns, phase_ps : natural);
+  generic (minimum_ns, recovery_ns, phase_ps, rearm_ticks : natural);
 end entity;
 
 architecture test of overlap_tb is
 begin
   work.overlap_settings.minimum_width <= minimum_ns * 1 ns;
   work.overlap_settings.full_delay <= recovery_ns * 1 ns;
-  reader : entity work.recycled_tb generic map (phase_ps => phase_ps);
+  reader : entity work.recycled_tb generic map (phase_ps => phase_ps, rearm_ticks => rearm_ticks);
 end architecture;

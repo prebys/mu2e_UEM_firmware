@@ -5,7 +5,7 @@ use ieee.numeric_std.all;
 use std.textio.all;
 
 entity recycled_tb is
-  generic (phase_ps : natural := 4000);
+  generic (phase_ps : natural := 4000; rearm_ticks : natural := 0);
 end entity;
 architecture test of recycled_tb is
   signal adc_clk, read_clk, gate, request, clear : std_logic := '0';
@@ -53,6 +53,14 @@ begin
       threshold <= std_logic_vector(to_signed(level, 32));
       height_quota <= std_logic_vector(to_unsigned(2*quota-1, 32));
       area_quota <= std_logic_vector(to_unsigned(6*quota-1, 32));
+      if rearm_ticks > 0 then
+        -- Synthetic recovery. Both inputs change on falling ADC edges.
+        -- Start sampling exactly rearm_ticks after clear releases.
+        clear <= '1';
+        wait for 32 ns;
+        clear <= '0';
+        wait for rearm_ticks * 4 ns;
+      end if;
       for i in 1 to groups loop
         gate <= '1';
         readline(stimulus, row);

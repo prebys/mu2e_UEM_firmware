@@ -116,6 +116,7 @@ class RegressionTests(unittest.TestCase):
                                   ("AREA_VALID 1 113000", "AREA_VALID 1 109000", "AREA_VALID"),
                                   ("GATE_START 1 1000", "GATE_START 1 5000", "GATE_START"),
                                   ("25000 release", "21000 release", "wrong reset"),
+                                  ("release 6 3", "release 6 0", "wrong reset"),
                                   ("FIFO_PIN peakhighfifo_imp 89000 write", "", "first write"),
                                   ("banks(1)", "banks(0)", "expected exactly")):
                 log.write_text(good.replace(old, new))

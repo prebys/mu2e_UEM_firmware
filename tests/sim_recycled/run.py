@@ -202,6 +202,13 @@ def compile_design(ghdl, out, flags, netlist):
                     HERE / "recycled_tb.vhd"], cwd=out, check=True)
 
 
+def check_spacing(ghdl, out, flags):
+    # Run before binding any simulation-only detector wrapper.
+    subprocess.run([ghdl, "-a", *flags, HERE / "reset_spacing_tb.vhd"], cwd=out, check=True)
+    subprocess.run([ghdl, "-r", *flags, "reset_spacing_tb", "--assert-level=error",
+                    "--ieee-asserts=disable-at-0"], cwd=out, check=True)
+
+
 def write_cases(out, cases):
     expected = []
     with (out / "gates.txt").open("w") as f:
@@ -252,6 +259,8 @@ def main():
     ghdl = os.environ.get("GHDL", "ghdl")
     flags = ["--std=08", "-frelaxed-rules"]
     compile_design(ghdl, out, flags, args.netlist)
+    if args.netlist and args.pipelined_v2:
+        check_spacing(ghdl, out, flags)
     with (out / "sim.log").open("w") as log:
         subprocess.run([ghdl, "-r", *flags, "recycled_tb", "--assert-level=error",
                         "--ieee-asserts=disable-at-0"], cwd=out, stdout=log, check=True)

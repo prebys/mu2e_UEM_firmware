@@ -4,7 +4,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from run import HERE, compile_design, records, verify, write_cases
+from run import HERE, check_spacing, compile_design, records, verify, write_cases
 
 
 def boundary_cases():
@@ -43,20 +43,26 @@ def main():
     cases = list(boundary_cases())
     expected = write_cases(out, cases)
     compile_design(ghdl, out, flags, False)
-    subprocess.run([ghdl, "-a", *flags, HERE / "reset_spacing_tb.vhd"], cwd=out, check=True)
-    subprocess.run([ghdl, "-r", *flags, "reset_spacing_tb", "--assert-level=error"], cwd=out, check=True)
+    check_spacing(ghdl, out, flags)
     subprocess.run([ghdl, "-a", *flags, HERE.parent / "sim_link/fifo_observer.vhd",
                     HERE / "overlap.vhd"], cwd=out, check=True)
     for phase in range(500, 8000, 1000):
-        for width in (0, args.minimum_ns):
-            name = f"{phase}-{width}"
-            recovery = args.recovery_ns if width else 0
+        # Test the observed 36 ns rapid rearm and a synthetic 4 ns gap.
+        # Drive the native reset controller in both recovery scenarios.
+        for width, gap in ((0, 0), (args.minimum_ns, 0), (0, 9), (0, 1)):
+            name = f"{phase}-{width}" if not gap else f"{phase}-rearm-{gap}"
+            recovery = args.recovery_ns if width or gap else 0
+            print(f"Run {name}, modeled FULL {recovery} ns", flush=True)
             with (out / f"{name}.log").open("w") as log:
                 subprocess.run([ghdl, "-r", *flags, "overlap_tb", f"-gminimum_ns={width}",
-                                f"-grecovery_ns={recovery}", f"-gphase_ps={phase}",
+                                f"-grecovery_ns={recovery}", f"-gphase_ps={phase}", f"-grearm_ticks={gap}",
                                 "--assert-level=error", "--ieee-asserts=disable-at-0"],
                                stdout=log, cwd=out, check=True)
             verify(out, cases, expected)
+            # Three FIFOs, each with an extra clear in the rearm runs.
+            if recovery:
+                ready = (out / f"{name}.log").read_text().count(f"FULL_READY {recovery}\n")
+                assert ready == len(cases) * (6 if gap else 3), f"{name}: {ready} FULL releases"
             (out / "readout.hex").rename(out / f"{name}.hex")
             print(f"PASS overlap {name} exact readout for {len(cases)} gates")
 

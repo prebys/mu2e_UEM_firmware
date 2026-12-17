@@ -59,7 +59,7 @@ def run_offline(output: Path, full=True, overlap_ns=24):
     py = sys.executable
     jobs = {
         "overlap": ([py, TESTS / "sim_recycled/overlap.py", output / "overlap",
-                     "--minimum-ns", str(overlap_ns)], {"PASS overlap ": 16, "PASS 39 reset spacing": 1}),
+                     "--minimum-ns", str(overlap_ns)], {"PASS overlap ": 32, "PASS 39 reset spacing": 1}),
         "link": ([py, TESTS / "sim_link/run.py", "--pipelined-v2", "--observe-fifo",
                   *phases, output / "link"],
                  {"PASS IO bus, external and FE triggers": 1, "GMII phase ": 16 if full else 4}),
@@ -81,7 +81,7 @@ def run_offline(output: Path, full=True, overlap_ns=24):
         "settings": (["bash", TESTS / "sim_settings/run.sh", "ghdl"],
                      {" ADC phase=": 118}),
         "recycled_netlist": ([py, TESTS / "sim_recycled/run.py", "--pipelined-v2", "--netlist"],
-                              {"PASS pipelined 28 gates, 89 heights, 84 areas": 1}),
+                              {"PASS pipelined 28 gates, 89 heights, 84 areas": 1, "PASS 39 reset spacing": 1}),
     }
     ghdl = os.environ.get("GHDL") or "ghdl"
 

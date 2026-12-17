@@ -1,4 +1,4 @@
--- Check the synthesized path's source architecture directly, with no
+-- Check the detector RTL or its GHDL netlist directly, with no
 -- simulation reset extension. One tick here is a 4 ns ADC clock period.
 library ieee;
 use ieee.std_logic_1164.all;
@@ -14,7 +14,7 @@ architecture test of reset_spacing_tb is
   signal samples : std_logic_vector(63 downto 0) := (others => '0');
 begin
   clk <= not clk after 2 ns;
-  dut : entity work.recycled_peak(pipeline)
+  dut : entity work.recycled_peak
     port map (clk, '0', clear, gate, samples(63 downto 48), samples(47 downto 32),
               samples(31 downto 16), samples(15 downto 0), x"ff9c",
               rst, height_valid, area_valid, height, area);
