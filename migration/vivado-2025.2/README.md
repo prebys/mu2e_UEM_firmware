@@ -11,13 +11,29 @@ python3 migration/vivado-2025.2/build.py --retain-jesd \
     --retarget-pcs-clock --trim-unused-amc-tx /var/tmp/uem-v29.12-2025.2
 ```
 
-Every normal launch runs the [candidate regression](REGRESSION.md). Check `regression/results.json` and the process exit status before using an image. **The pinned v29.12 RTL fails the FIFO reset checks.** Compilation can still produce a diagnostic image. Running the staged Tcl alone omits the regression.
+Every normal launch runs the [candidate regression](#candidate-regression). Check `regression/results.json` and the process exit status before using an image. **The pinned v29.12 RTL fails the FIFO reset checks.** Compilation can still produce a diagnostic image. Running the staged Tcl alone omits the regression.
 
 Use `--prepare-only` to verify and stage the same source inputs without invoking Vivado. The retained mode uses the original UEM JESD v3.1 checkpoint because the current JESD catalog does not support this 7-series part. The other five IPs are managed by 2025.2.
 
 `--retarget-pcs-clock` translates four pin references in the staged XDC to the corresponding 125 MHz MMCM output in PCS/PMA 17.0. The clock periods and exceptions are the same. `--trim-unused-amc-tx` reproduces 2016.2's removal of eight undriven AMC TX outputs. It verifies each port is attached only to a permanently disabled output buffer before trimming. If routed setup slack is negative, one physical optimization pass runs under the same constraints.
 
 The retained core has Git tree `397bef7d5389aefbbeaadca0658daf00e1f2c82e`. Its out-of-context DCP identifies Vivado 2016.2 build 1577090, the UEM part and top `jesd204_phy_1`. Its SHA-256 is `55feccba3f565d912c8daf51c7ff36f6a09425a689cda522e7268cda18b1b186`. The launcher inventories each retained file. Prior Vivado 2025.2 builds accepted this DCP for both JESD instances.
+
+## Candidate regression
+
+[regression.py](regression.py) runs the same checks separately with `offline [--quick] OUTPUT` or `reports EXISTING_BUILD OUTPUT`. Each takes a new output directory outside a checkout and writes `results.json`. The normal [build.py](build.py) invocation above puts it in the build's `regression/` directory. The receipt records the checkout, test and input hashes, launch options, tool versions and available bitfile SHA-256. Archived evidence is labeled separately.
+
+| Exit | Meaning |
+| --- | --- |
+| 1 | A FAIL blocks qualification, including when tools are missing. Simulation failures still allow diagnostic compilation. |
+| 77 | INCOMPLETE. Required tools, models or evidence are UNAVAILABLE. |
+| 0 | Selected checks passed. Only a complete new candidate can receive AUTOMATED_PASS. Offline and archived subsets leave qualification NOT_EVALUATED. |
+
+SKIP means outside the selected scope. Treat a missing receipt or IN_PROGRESS as incomplete. Review CDC, timing coverage, DRC warnings and IP changes separately. Monitor boot, link lock and actual acquisition require device evidence.
+
+* [Offline simulations](regression_sims.py) cover acknowledged triggers, settings, RAW1/RAW4, packet recovery, UDP stress and byte-exact framing at eight clock offsets. The quick subset uses two link phases and omits UDP stress and GHDL synthesis. The [detector](../../tests/sim_recycled/run.py) and [link](../../tests/sim_link/run.py) select `--pipelined-v2` for the v29.12 area algorithm. Its oracle merges clipped ten-quartet windows starting two quartets before each peak. Earlier scoreboards remain available for their matching revisions.
+* [FIFO checks](regression_fifo.py) observe the actual height FIFO and both area banks on all four channels with ideal queues. At 4 ns write and 8 ns read periods, the selected synchronized asynchronous reset with FULL reset value 1 and safety disabled requires at least 8 ns asserted and 48 ns between pulses. The 24 ns phase recommendation is advisory. The checker conservatively excludes both enables until 240 ns after release, separately from width and spacing. See [AMD PG057, pp. 127–131](https://docs.amd.com/api/khub/documents/Ds0JjAYlvIFpRMxJMOrbRw/content#page=127). The [controls](../../tests/sim_link/fifo_controls_tb.vhd) include a 4 ns pulse that overlaps a read edge. `fifo-pins.tsv` and `recovery-pins.tsv` report times in ps and first enables relative to release.
+* XSim runs the [FIFO scoreboard](../../tests/sim_compare/fifo/README.md) on generated behavioral and synthesized models, bound by XCI digest to the build audit. Its standalone reset stimulus cannot validate the RTL pulse. [Routed checks](regression_reports.py) verify the implementation evidence described below. They compare configuration bytes after reapplying the ELF to a separate image, or verify the saved comparison during archive review.
 
 ## Build inputs and effective settings
 
