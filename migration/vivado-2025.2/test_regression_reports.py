@@ -29,6 +29,17 @@ class ReportTests(unittest.TestCase):
         for key in ("timing", "route", "drc", "ip", "monitor"):
             self.status(key, "FAIL")
 
+    def test_diagnostic_id_must_match_detector(self):
+        log = self.out / "project/uem.runs/synth_1/runme.log"
+        log.parent.mkdir(parents=True)
+        (self.out / "inputs.tsv").write_text((build.HERE / "inputs.tsv").read_text())
+        self.assertIn("uem_build_id=1797533579 ", (build.HERE / "build.tcl").read_text())
+        for number, expected in (("1797533579", "PASS"), ("1797442437", "FAIL")):
+            log.write_text(f"Command: synth_design -top {build.TOP} -part xc7k420tffg1156-2 -verbose\n"
+                           "Parameter experimental_gate_ack bound to: 1\nParameter use_recycled_v2 bound to: 1\n"
+                           f"Parameter uem_build_id bound to: {number}\n")
+            self.status("synthesis", expected)
+
     def test_timing(self):
         template = """Design State : Routed
 checking no_clock (0)

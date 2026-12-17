@@ -254,7 +254,7 @@ def overlap(out):
         raise ValueError("wrong overlap cases or order")
     native, trial = [], []
     for phase in range(500, 8000, 1000):
-        actual = overlap_trace(directory / f"{phase}-0.log", 0)
+        actual = overlap_trace(directory / f"{phase}-0.log", RECOMMENDED)
         extended = overlap_trace(directory / f"{phase}-{RECOMMENDED // 1000}.log", RECOMMENDED)
         for a, b in zip(actual, extended, strict=True):
             if (a["gate"], a["pin"], a["start"], max(a["width"], RECOMMENDED)) != (

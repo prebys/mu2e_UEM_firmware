@@ -30,7 +30,17 @@ def synthesis(reports):
     log = (reports.parent / "project/uem.runs/synth_1/runme.log").read_text()
     require(f"Command: synth_design -top {build.TOP} -part xc7k420tffg1156-2 " in log,
             "missing expected top and part in synthesis command")
-    expected = {"experimental_gate_ack": "1", "use_recycled_v2": "1", "uem_build_id": "1797442437"}
+    # Same monitor and generics, but the reset variant must not identify
+    # itself as the earlier v29.12 bitfile. inputs() authenticates these rows.
+    manifest = (reports.parent / "inputs.tsv").read_text().splitlines()
+    detector, = [row[3] for row in csv.reader(manifest, delimiter="\t")
+                 if len(row) == 4 and row[2] == "hdl/recycled_peak.vhd"]
+    original = {
+        "b0201064e348c72274c450312837409b459dc969c0c1ce44ed59ff8f53bf4646",
+        "a50e9549729716844f9f180e43d3d9240605779eef9b9c20bd8eef5f8a386621",  # timing comments
+    }
+    build_id = "1797442437" if detector in original else "1797533579"
+    expected = {"experimental_gate_ack": "1", "use_recycled_v2": "1", "uem_build_id": build_id}
     for key, value in expected.items():
         actual = set(re.findall(rf"Parameter {key} bound to: (\S+)", log))
         require(actual == {value}, f"{key} expected {value}, found {sorted(actual)}")

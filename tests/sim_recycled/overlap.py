@@ -43,6 +43,8 @@ def main():
     cases = list(boundary_cases())
     expected = write_cases(out, cases)
     compile_design(ghdl, out, flags, False)
+    subprocess.run([ghdl, "-a", *flags, HERE / "reset_spacing_tb.vhd"], cwd=out, check=True)
+    subprocess.run([ghdl, "-r", *flags, "reset_spacing_tb", "--assert-level=error"], cwd=out, check=True)
     subprocess.run([ghdl, "-a", *flags, HERE.parent / "sim_link/fifo_observer.vhd",
                     HERE / "overlap.vhd"], cwd=out, check=True)
     for phase in range(500, 8000, 1000):

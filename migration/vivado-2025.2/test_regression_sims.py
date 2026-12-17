@@ -49,7 +49,7 @@ class SimulationTests(unittest.TestCase):
                 self.assertEqual(checks["overlap"][0], "PASS")
                 calls = [c for c in run.call_args_list if c.args[1] == "overlap"]
                 self.assertEqual(len(calls), 1)
-                self.assertEqual(calls[0].args[3], {"PASS overlap ": 16})
+                self.assertEqual(calls[0].args[3], {"PASS overlap ": 16, "PASS 39 reset spacing": 1})
 
     def test_xsim_results_must_match_candidate_ip(self):
         inputs = {}
