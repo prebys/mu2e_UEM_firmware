@@ -1,242 +1,335 @@
+"""Apply the capture profile after the FMC228 chips and links are initialized."""
+
+from __future__ import annotations
+
+import os
+import re
 import sys
-print(sys.version)
-
-import serial
 import time
+from dataclasses import dataclass
+from pathlib import Path
 
-# #######################
-#
-# CONFIGURE SETTINGS BELOW HERE
-#
-# #######################
+from fmc228_monitor import open_monitor, read_register, read_spi, require_stream_off
 
-# 1. Trigger mode (7F = ext. trig., FE = one FD, FD = two FD, 00 = anything) (input in hex string)
-# Ext. trigger expects, for example, 1.3V positive pulse, 400ns
-# Something like 18ns is actually too *short* maybe so be careful
-# If you split the trigger output from signal generator in two, it decreases voltage
-#     so do something like 1.9V for that (when splitting)
-trigger_setting = "FE"
 
-# 2. Trigger settings
-# each clock is 4ns, trigger_delay is in units of clock cycles
-# so for example, settings trigger_delay = 3000 will correspond to 
-# 12,000 ns of peak finding, if it doesn't hit the peak limit set below first
-
-# 0x5DC = 1500ns(?)
-# 0x2710 = 10000ns = 10us (?)
-# 0x4E20 = 20000
-# 0x3B9ACA00 = 1s
-# 0x1DCD6500 = 500 ms
-# 0x11E1A300 = 300 ms (0.3 * 50 = 15s max event time?)
-# 0x07fcad80 = 134 ms
-# 0x05f5E100 = 100 ms 
-trigger_delay = 0x11E1A300
-# trigger_delay = "0"
-
-# number of subevents per event, setting "3" for example will record subevents 1.0, 1.1, 1.2 (total of 3)
-# n_subevn = 20  # counts from 0 to 19 for every event
+# Capture profile. See documentation_texts/trigger_settings.md for trigger modes.
+trigger_setting = "FE"  # 7F external trigger, FE one fast detect, FD two fast detects
+trigger_delay = 0x11E1A300  # peakfinding gate register
 n_subevn = 100
-waveform_length = 0  # number of packets per subevent (two data points per packet)
-# two data points per packet: a setting of "100" gives 200ns of data
-
-# 5. Test mode (0000=off, 0001=midscale short, 1111=ramp) (input in binary)
-# There's the AD9234 test mode (0x550) and JESD204B test mode (0x573)
-# AD9234 test mode comes first in the datachain, and for example the ramp will be a full
-# 16-bit ramp.
-# The JESD204B test mode is the one that is used to test the datachain,
-# and it will be a 12-bit ramp.
-adc0_test_mode = 0b0000
-adc1_test_mode = 0b0000
-jesd0_test_mode = 0b0000
-jesd1_test_mode = 0b0000
-
-# FPGA test mode: 0000: normal, 0001: checkerboard, 0010: 0xFFFF0000, 1001: data_adc_length value (ramp)
-# 1010: triangle wave
-fpga_test_mode = 0b0000
-
-# 6. ADC Threshold (max 8192) and Dwell Time Settings (max 65,535)
-# at 300/400, lowest negative peak detected was -0.075V
-# with testing, threshold 1000 = 149.3mV
-# About threshold:
-# ADC values go from -2048 to +2047
-# The threshold is set from 0 to 8195
-# Therefore, to convert a threshold value to an ADC value, DIVIDE BY 4
-# For example, setting upper threshold to 200 will allow any signal with an ADC value greater than 200 / 4 = 50
-# If you want to only allow ADC signals greater than 400, you should set the upper threshold to 400 * 4 = 1600
-lower_threshold = 200
-upper_threshold = 500
-dwell_time = 4  # in clock cycles (1 ns per cycle)
-
-# 7. Peakfinding threshold
-# Input four character hex, for example, B000 = -20480
+waveform_length = 0  # Requested raw groups minus one, for the legacy register convention.
+raw_adc_enabled = False
+raw_adc_channel = 0
+raw_adc_all_channels = False  # RAW4 requires enabled, selector zero and <=128 groups per ADC.
+raw_adc_first_tick = 0
 peakfinding_thr = -100
 n_peaks = 50
-# Peakhigh count (number of events for peak height packets)
-# Two peak high packets per event, so total number of peaks is count/2
-# (Default: 84)
-peakhigh_count = n_peaks * 2  # 84/2 = 42 peaks allowed
-# Peakarea count (number of events for peak area packets)
-# Six peak area packets per ecent, so total number of peaks is count/6
-# (Default: 252)
+
+# Zero selects normal operation. ADC and JESD test modes are independent.
+adc0_test_mode = 0
+adc1_test_mode = 0
+jesd0_test_mode = 0
+jesd1_test_mode = 0
+fpga_test_mode = 0
+
+# ADC fast-detect thresholds and dwell register.
+lower_threshold = 200
+upper_threshold = 500
+dwell_time = 4
+adc0_fd_0 = True
+adc0_fd_1 = True
+adc1_fd_0 = True
+adc1_fd_1 = True
+adc0_invert = False
+adc1_invert = False
+adc1_b_disable = 0
+
+peakhigh_count = n_peaks * 2
 peakarea_count = n_peaks * 6
 
 
-# LOG CURRENT SETTINGS
-to_log_data = {
-    "Peakfinding Length": trigger_delay,
-    "Number of subevents": n_subevn,
-    "Raw Data Length": waveform_length,
-    "Peakfinding Threshold": peakfinding_thr,
-    "Peak height event count": peakhigh_count,
-    "Peak area event count": peakarea_count,
-    "FPGA Test Mode": fpga_test_mode,
-}
-
-# #######################
-#
-# CONFIGURE SETTINGS ABOVE HERE
-# (don't modify anything below this line)
-#
-# #######################
-
-# Serial Port Configuration
-SERIAL_PORT = "/dev/ttyUSB_FMC228"  # Adjust as needed
-BAUD_RATE = 115200  # Adjust to match your device's baud rate
-
-# Open the serial connection
-ser = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=1)
-
-# Check if the serial connection is open
-if not ser.is_open:
-    print("Serial port is not open. Exiting...")
-    exit()
-
-# Function to send command to serial console
-def send_command(command):
-    print(f"Sending: {command}")  # Print for debugging
-    ser.write((command + "\r").encode())  # Send over serial
-    time.sleep(0.2)  # 200ms delay (equivalent to `usleep 200000`)
-    
-def dec_to_hex(dec_in: int, bytes: int = 2) -> str:
-    """Convert decimal to signed hex string (2's complement)."""
-    return dec_in.to_bytes(bytes, byteorder='big', signed=True).hex()
-
-assert dec_to_hex(-20480) == "b000"
-assert dec_to_hex(20999) == "5207"
-assert dec_to_hex(-20480, 4) == "ffffb000"
-assert dec_to_hex(0x7fcad80, 4) == "07fcad80"
-
-# Send commands
-
-# 1. Trigger mode
-send_command(f"poke cf00003c {trigger_setting}   -- trigger mode")
-
-# 2. Trigger settings
-send_command(f"poke cf000044 {dec_to_hex(trigger_delay, 4)}   -- Peakfinding length")
-assert n_subevn > 0
-# need subevn - 1 because, for example, setting n_subevn = 3 records events 1.0, 1.1, 1.2, 1.3 (four events)
-send_command(f"poke cf00004c {dec_to_hex(n_subevn - 1)}   -- number of subevents")
-send_command(f"poke cf000048 {dec_to_hex(waveform_length + 1)}   -- Raw data length")
-
-# 5. Test mode
-send_command(f"wspi adc0 550 {hex(adc0_test_mode)[2:]}   -- ADC0 test mode")
-send_command(f"wspi adc1 550 {hex(adc1_test_mode)[2:]}   -- ADC1 test mode")
-send_command(f"wspi adc0 573 {hex(jesd0_test_mode)[2:]}   -- JESD204B(0) test mode")
-send_command(f"wspi adc1 573 {hex(jesd1_test_mode)[2:]}   -- JESD204B(1) test mode")
-
-# FPGA test mode
-fpga_test_hex = hex(fpga_test_mode)[2:]
-adc_csr_hex = f"0{fpga_test_hex}000001"
-send_command(f"poke cf000038 {adc_csr_hex}   -- FPGA test mode")
-
-# 6. ADC Threshold and Dwell Time
-# Compute register values
-lower_threshold_lower = hex(lower_threshold & 0xFF)[2:]
-lower_threshold_upper = hex((lower_threshold >> 8) & 0x1F)[2:]
-
-upper_threshold_lower = hex(upper_threshold & 0xFF)[2:]
-upper_threshold_upper = hex((upper_threshold >> 8) & 0x1F)[2:]
-
-dwell_time_lower = hex(dwell_time & 0xFF)[2:]
-dwell_time_upper = hex((dwell_time >> 8) & 0xFF)[2:]
-
-# Send commands
-send_command(f"wspi adc0 249 {lower_threshold_lower}   -- lower threshold lower bits")
-send_command(f"wspi adc0 24a {lower_threshold_upper}   -- lower threshold upper bits")
-send_command(f"wspi adc1 249 {lower_threshold_lower}   -- lower threshold lower bits")
-send_command(f"wspi adc1 24a {lower_threshold_upper}   -- lower threshold upper bits")
-
-send_command(f"wspi adc0 247 {upper_threshold_lower}   -- upper threshold lower bits")
-send_command(f"wspi adc0 248 {upper_threshold_upper}   -- upper threshold upper bits")
-send_command(f"wspi adc1 247 {upper_threshold_lower}   -- upper threshold lower bits")
-send_command(f"wspi adc1 248 {upper_threshold_upper}   -- upper threshold upper bits")
-
-send_command(f"wspi adc0 24B {dwell_time_lower}   -- dwell time lower bits")
-send_command(f"wspi adc0 24C {dwell_time_upper}   -- dwell time upper bits")
-send_command(f"wspi adc1 24B {dwell_time_lower}   -- dwell time lower bits")
-send_command(f"wspi adc1 24C {dwell_time_upper}   -- dwell time upper bits")
-
-# 7. Peakfinding threshold
-send_command(f"poke cf000050 {dec_to_hex(peakfinding_thr)}   -- peakfinding thr")
-send_command(f"poke cf000054 {dec_to_hex(peakhigh_count - 1)}   -- peak high count")
-send_command(f"poke cf000058 {dec_to_hex(peakarea_count - 1)}   -- peak area count")
+SETTINGS_FILE = Path(__file__).resolve().parent.parent / "socketudp/current_adc_settings.txt"
+SETTINGS_UNVERIFIED = "FMC228 capture settings need setup and readback before taking data.\n"
+GATE_REGISTER = 0xcf000044
+MAX_GATE_TICKS = 300_000_000
+RAW_CONTROL = 0xcf00009c
+RAW_FIRST_TICK = 0xcf0000a0
+RAW_GROUPS = 0xcf000048
+RAW_CONTROL_SIGNATURE = 0x52410000
+RAW_CONTROL_BUSY = 8
+RAW4_CONTROL = 0x11
+PEAK_HEIGHT_LIMIT = 0xcf000054
+PEAK_AREA_LIMIT = 0xcf000058
+# The hardware stores each per-channel quota as a last-word index.
+PACKET_QUOTA_WORDS = 1976
 
 
-# LOG CURRENT SETTINGS
-with open("../socketudp/current_adc_settings.txt", "w") as f:
-    for i, j in to_log_data.items():
-        f.write(f"{i}: {j}\n")
+@dataclass(frozen=True)
+class RawCaptureSettings:
+    enabled: bool
+    channel: int
+    start_tick: int
+    groups: int
+    raw4: bool = False
+
+    def __post_init__(self):
+        if type(self.enabled) is not bool or type(self.raw4) is not bool:
+            raise ValueError("Raw ADC enable and RAW4 selection must be boolean")
+        if (any(type(v) is not int for v in (self.channel, self.start_tick, self.groups))
+                or not (0 <= self.channel <= 3 and 0 <= self.start_tick <= 65535
+                        and 1 <= self.groups <= (128 if self.raw4 else 512))):
+            raise ValueError("Raw ADC channel, first tick or group count is out of range")
+        if self.raw4 and (not self.enabled or self.channel != 0):
+            raise ValueError("RAW4 requires enabled capture and channel selector zero")
+
+    @property
+    def control(self):
+        return RAW4_CONTROL if self.raw4 else (self.channel << 1) | int(self.enabled)
+
+    def packet_words(self, height_limit, area_limit):
+        """Quota charged to one packet, using the two last-index registers."""
+        raw_words = (8 if self.raw4 else 2) * self.groups if self.enabled else 0
+        words = 4 * (height_limit + area_limit) + raw_words
+        if words > PACKET_QUOTA_WORDS:
+            raise ValueError("Raw ADC window and peak limits exceed the packet budget")
+        return words
+
+    def metadata(self):
+        return {
+            "Raw Data Length": self.groups - 1,
+            "Raw ADC Enabled": int(self.enabled),
+            "Raw ADC Channel": self.channel,
+            **({"Raw ADC Channel Mask": 15} if self.raw4 else {}),
+            "Raw ADC First Tick": self.start_tick,
+            "Raw ADC Groups": self.groups,
+        }
 
 
+def _require_raw4(command):
+    # The standalone setup script runs from code/ without the analysis package.
+    # Every RAW1 image shares the signature, so it cannot authorize bit 4.
+    response = command("ver").replace("\r", "")
+    builds = re.findall(r"^UEM identity 55454d31 firmware 001d000b build ([0-9a-f]{8}) "
+                        r"format 00000002 capabilities 000000ff$", response, re.M)
+    banner = "Purdue debug monitor 1.05 - AMC502+XAUI+FMC228(1) version."
+    if (response.count("Purdue debug monitor ") != 1 or banner not in response.splitlines()
+            or response.count("UEM identity ") != 1 or len(builds) != 1
+            or not 0 < int(builds[0], 16) <= 0x7fffffff):
+        raise RuntimeError("RAW4 requires verified v29.11 firmware and monitor 1.05")
 
 
+def _read_raw_control(command):
+    deadline = time.monotonic() + 1
+    while True:
+        value = read_register(command, RAW_CONTROL)
+        if value & 0xffff0000 != RAW_CONTROL_SIGNATURE:
+            return None
+        if not value & RAW_CONTROL_BUSY:
+            control = value & 0xffff
+            if control > 7 and control != RAW4_CONTROL:
+                raise RuntimeError(f"Invalid Raw ADC control {value:08x}")
+            return control
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Raw ADC settings did not settle")
 
-# OLD ARCHIVED SETTING OPTIONS
 
-enable_old_settings = True
+def read_raw_settings(command) -> RawCaptureSettings | None:
+    """Read the settled raw profile, or return None for a legacy image."""
+    control = _read_raw_control(command)
+    if control is None:
+        return None
+    if control == RAW4_CONTROL:
+        _require_raw4(command)
+    return RawCaptureSettings(bool(control & 1), (control >> 1) & 3,
+                              read_register(command, RAW_FIRST_TICK), read_register(command, RAW_GROUPS),
+                              raw4=control == RAW4_CONTROL)
 
-if enable_old_settings:
-    
-    # 3. Enable FD
-    adc0_fd_0 = True
-    adc0_fd_1 = True
-    adc1_fd_0 = True
-    adc1_fd_1 = True
-    
-    # 4. adc_invert
-    adc0_invert = False
-    adc1_invert = False
-    
-    # 3. Enable FD
-    def fd_enable(adc, fd0, fd1):
-        if not fd0:
-            print(f"WARNING: Disabling {adc} FD_0")
-        if not fd1:
-            print(f"WARNING: Disabling {adc} FD_1")
-        fd0_binary = 0b000111 if not fd0 else 0
-        fd1_binary = 0b111000 if not fd1 else 0
-        fd_value = fd0_binary | fd1_binary
-        send_command(f"wspi {adc} 40 {dec_to_hex(fd_value)}")
-    
-    fd_enable("adc0", adc0_fd_0, adc0_fd_1)
-    fd_enable("adc1", adc1_fd_0, adc1_fd_1)
-    
-    # 4. ADC Invert
-    if adc0_invert:
-        send_command(f"wspi adc0 561 {dec_to_hex(0b101)}")
-    else:
-        send_command(f"wspi adc0 561 {dec_to_hex(0b001)}")
-    
-    if adc1_invert:
-        send_command(f"wspi adc1 561 {dec_to_hex(0b101)}")
-    else:
-        send_command(f"wspi adc1 561 {dec_to_hex(0b001)}")
 
-print("DISABLING ADC1_B (channel 4)")
-send_command("wspi adc1 008 2")
-# send_command("wspi adc1 015 1")  # disable
-send_command("wspi adc1 015 0")  # enable
-send_command("wspi adc1 008 3")
+def check_gate(command, ticks):
+    """Protect legacy monitors without probing registers they do not have."""
+    if type(ticks) is not int or not 0 <= ticks <= MAX_GATE_TICKS:
+        raise ValueError(f"Gate must be an integer from 0 to {MAX_GATE_TICKS} ticks")
+    if 0 < ticks < 1023:
+        # Legacy Counting1 can underflow on a nonzero short gate. Only use
+        # that range with a short-gate-capable image and an assigned build.
+        identity = re.findall(r"^UEM identity 55454d31 firmware ([0-9a-f]{8}) build ([0-9a-f]{8}) "
+                              r"format 00000002 capabilities ([0-9a-f]{8})$", command("ver").replace("\r", ""), re.M)
+        if len(identity) != 1:
+            raise ValueError("Short nonzero gate needs verified short-gate firmware")
+        version, build, caps = (int(v, 16) for v in identity[0])
+        if not (0x001d0008 <= version < 0x001e0000 and 0 < build <= 0x7fffffff and caps & 0x10):
+            raise ValueError("Short nonzero gate unsupported by this firmware")
 
-# Close the serial connection
-ser.close()
+
+def write_gate(command, ticks):
+    check_gate(command, ticks)
+    _write_verified(command, GATE_REGISTER, ticks)
+
+
+def _write_verified(command, address, value):
+    response = command(f"poke {address:08x} {value:x}")
+    if isinstance(response, str) and ("Setting rejected." in response or "acknowledgement timeout" in response):
+        raise RuntimeError(f"FPGA capture setting was not acknowledged at {address:08x}")
+    observed = _read_raw_control(command) if address == RAW_CONTROL else read_register(command, address)
+    if observed != value:
+        raise RuntimeError(f"FPGA capture setting did not verify at {address:08x}")
+
+
+def _disarm_raw(command, control):
+    if control & 1:
+        # RAW4 has no disabled encoding with bit 4 set.
+        control = 0 if control == RAW4_CONTROL else control & ~1
+        _write_verified(command, RAW_CONTROL, control)
+    return control
+
+
+def configure_raw(command, *, enabled: bool, channel: int, start_tick: int,
+                  groups: int, raw4: bool = False) -> RawCaptureSettings:
+    """Select RAW4 with enabled=True, channel=0, raw4=True. Disarm with enabled=False, channel=0."""
+    requested = RawCaptureSettings(enabled, channel, start_tick, groups, raw4)
+    require_stream_off(command)
+    control = _read_raw_control(command)
+    if control is None:
+        mode = "RAW4" if raw4 else "RAW1"
+        raise RuntimeError(f"The loaded image does not support {mode}")
+    if raw4 or control == RAW4_CONTROL:
+        _require_raw4(command)
+    if enabled:
+        requested.packet_words(read_register(command, PEAK_HEIGHT_LIMIT), read_register(command, PEAK_AREA_LIMIT))
+
+    control = _disarm_raw(command, control)
+    _write_verified(command, RAW_FIRST_TICK, start_tick)
+    _write_verified(command, RAW_GROUPS, groups)
+    if requested.control != control:
+        _write_verified(command, RAW_CONTROL, requested.control)
+    observed = read_raw_settings(command)
+    if observed != requested:
+        raise RuntimeError("Raw ADC profile readback did not verify")
+    return observed
+
+
+def write_settings(text):
+    # Replace the receiver's header as a unit, including when marking it unverified.
+    temporary = SETTINGS_FILE.with_name(f".{SETTINGS_FILE.name}.{os.getpid()}")
+    try:
+        temporary.write_text(text)
+        temporary.replace(SETTINGS_FILE)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def record_settings(raw_settings=None):
+    settings = {
+        "Peakfinding Length": trigger_delay,
+        "Number of subevents": n_subevn,
+        "Raw Data Length": waveform_length,
+        "Peakfinding Threshold": peakfinding_thr,
+        "Peak height event count": peakhigh_count,
+        "Peak area event count": peakarea_count,
+        "FPGA Test Mode": fpga_test_mode,
+    }
+    if raw_settings is not None:
+        settings.update(raw_settings.metadata())
+    write_settings("".join(f"{key}: {value}\n" for key, value in settings.items()))
+
+
+def validate_profile():
+    """Check the entire requested profile before changing the first register."""
+    if not isinstance(trigger_setting, str) or not re.fullmatch(r"[0-9a-fA-F]{1,2}", trigger_setting):
+        raise ValueError("Trigger mask must be a hexadecimal byte")
+    for name, value, low, high in (
+        ("subevents", n_subevn, 1, 100),
+        ("threshold", peakfinding_thr, -32768, 32767),
+        ("height words", peakhigh_count, 2, 512),
+        ("area words", peakarea_count, 6, 512),
+        ("Raw ADC groups minus one", waveform_length, 0, 511),
+        ("test mode", fpga_test_mode, 0, 15),
+        ("fast detect low", lower_threshold, 0, 8191),
+        ("fast detect high", upper_threshold, 0, 8191),
+        ("fast detect dwell", dwell_time, 0, 65535),
+    ):
+        if type(value) is not int or not low <= value <= high:
+            raise ValueError(f"{name} must be an integer from {low} to {high}")
+    if lower_threshold > upper_threshold:
+        raise ValueError("Fast detect low threshold exceeds the high threshold")
+    if peakhigh_count % 2 or peakarea_count % 6:
+        raise ValueError("Peak quotas must contain complete height and area records")
+    raw = RawCaptureSettings(raw_adc_enabled, raw_adc_channel, raw_adc_first_tick,
+                             waveform_length + 1, raw_adc_all_channels)
+    raw.packet_words(peakhigh_count - 1, peakarea_count - 1)
+
+
+def apply_settings(command):
+    validate_profile()
+    check_gate(command, trigger_delay)
+    raw_control = _read_raw_control(command)
+    if raw_control is None and raw_adc_enabled:
+        mode = "RAW4" if raw_adc_all_channels else "RAW1"
+        raise RuntimeError(f"The loaded image does not support {mode}")
+    if raw_adc_all_channels or raw_control == RAW4_CONTROL:
+        require_stream_off(command)
+        _require_raw4(command)
+    quotas = [(PEAK_HEIGHT_LIMIT, peakhigh_count - 1), (PEAK_AREA_LIMIT, peakarea_count - 1)]
+    if raw_control is not None:
+        # v29.9+ checks each write, even with RAW1 disarmed. Keep the
+        # usual height-first order unless the previous area quota would
+        # overflow. In that case the new area limit must be smaller, so
+        # applying it first can only reduce the previous packet size.
+        old_area = read_register(command, PEAK_AREA_LIMIT)
+        if 4 * (peakhigh_count - 1 + old_area) > PACKET_QUOTA_WORDS:
+            quotas.reverse()
+    if raw_control is not None:
+        _disarm_raw(command, raw_control)
+    fpga_settings = {
+        0xcf00003c: int(trigger_setting, 16),
+        GATE_REGISTER: trigger_delay,
+        0xcf00004c: n_subevn - 1,
+        **({RAW_GROUPS: waveform_length + 1} if raw_control is None else {}),
+        0xcf000038: (fpga_test_mode << 24) | 1,
+        0xcf000050: int.from_bytes(peakfinding_thr.to_bytes(2, "big", signed=True), "big"),
+    }
+    fpga_settings.update(quotas)
+    thresholds = {
+        0x249: lower_threshold & 0xff, 0x24a: (lower_threshold >> 8) & 0x1f,
+        0x247: upper_threshold & 0xff, 0x248: (upper_threshold >> 8) & 0x1f,
+        0x24b: dwell_time & 0xff, 0x24c: (dwell_time >> 8) & 0xff,
+    }
+    adc_settings = {
+        "adc0": {0x550: adc0_test_mode, 0x573: jesd0_test_mode, **thresholds,
+                 0x40: (0 if adc0_fd_0 else 0x07) | (0 if adc0_fd_1 else 0x38),
+                 0x561: 5 if adc0_invert else 1},
+        "adc1": {0x550: adc1_test_mode, 0x573: jesd1_test_mode, **thresholds,
+                 0x40: (0 if adc1_fd_0 else 0x07) | (0 if adc1_fd_1 else 0x38),
+                 0x561: 5 if adc1_invert else 1},
+    }
+
+    for address, value in fpga_settings.items():
+        _write_verified(command, address, value)
+
+    for chip, settings in adc_settings.items():
+        for address, value in settings.items():
+            command(f"wspi {chip} {address:x} {value:x}")
+            if read_spi(command, chip, address) != value:
+                raise RuntimeError(f"{chip} capture setting did not verify at {address:x}")
+
+    # Register 0x015 is channel-specific. Restore the broadcast selection after ADC1_B.
+    command("wspi adc1 008 2")
+    command(f"wspi adc1 015 {adc1_b_disable:x}")
+    channel_setting = read_spi(command, "adc1", 0x015)
+    command("wspi adc1 008 3")
+    if channel_setting != adc1_b_disable or read_spi(command, "adc1", 0x008) != 3:
+        raise RuntimeError("ADC1_B setting or ADC1 broadcast selection did not verify")
+
+    if raw_control is not None:
+        return configure_raw(command, enabled=raw_adc_enabled, channel=raw_adc_channel,
+                             start_tick=raw_adc_first_tick, groups=waveform_length + 1,
+                             raw4=raw_adc_all_channels)
+
+
+if __name__ == "__main__":
+    try:
+        with open_monitor() as monitor:
+            require_stream_off(monitor)
+            write_settings(SETTINGS_UNVERIFIED)
+            record_settings(apply_settings(monitor))
+    except (RuntimeError, OSError, ValueError) as exc:
+        sys.exit(f"ADC settings failed: {exc}. Keep acquisition stopped and inspect the log.")

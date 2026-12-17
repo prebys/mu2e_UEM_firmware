@@ -54,8 +54,6 @@ end peakdata_stream;
 architecture Behavioral of peakdata_stream is
 
  
-  constant word_count : integer := 5;
-  signal count : integer range 0 to word_count-1;
   
   --constant number_channel : integer := 5;
   --signal nchannel :  integer range 0 to number_channel-1;
@@ -103,19 +101,31 @@ architecture Behavioral of peakdata_stream is
 begin
   
 
-  process ( rst, clk )
-    variable stat : std_logic_vector(31 downto 0);
+  process (clk)
   begin
-    if ( clk'event and clk = '1' ) then
-      last_inreq <= inreq;
-      if ( rst = '1' ) then
+    if rising_edge(clk) then
+      if rst = '1' then
+        -- Do not resume waiting on a channel whose done pulse could
+        -- have passed while the formatter was in reset.
+        state <= Idle;
+        last_inreq <= '0';
+        outreq0 <= '0';
+        outreq1 <= '0';
+        outreq2 <= '0';
+        outreq3 <= '0';
+        outdone <= '0';
+        outwr <= '0';
       else
+        last_inreq <= inreq;
         case state is
         when Idle =>
           nchannel <= unsigned(number_channel);
+          outreq0 <= '0';
+          outreq1 <= '0';
+          outreq2 <= '0';
+          outreq3 <= '0';
           outdone <= '0';
           outwr <= '0';
-          count <= word_count-1;
           if ( inreq = '1' and last_inreq = '0' and inbusy ='0') then
             state <= SendPeakStreamHeader;
             outdone <= '0';
@@ -132,7 +142,6 @@ begin
         when SendPeakStreamChannelHeader =>
             dout <= x"ee" & "0000" & std_logic_vector(nchannel) & x"eeee" ;
             outwr <= '1';
-            count <= word_count-1;
             state <= SendPeakStreamChannelReq;
 
         when SendPeakStreamChannelReq =>
@@ -162,7 +171,6 @@ begin
             outreq3 <= '0';
           end if;            
                 
-          count <= word_count-1;
           state <= SendPeakStreamChannelData;
 
         when SendPeakStreamChannelData =>
@@ -173,11 +181,8 @@ begin
             else
                 outwr <= '0';
             end if;
-            --if(count = 0) then
             if(indone0 = '1') then
                 state <= SendPeakStreamChannelEnd;
-            else 
-                count <= count -1;
             end if;            
          elsif(nchannel = "0001") then
             if(inwr1 = '1') then
@@ -186,11 +191,8 @@ begin
             else
                 outwr <= '0';
             end if;
-            --if(count = 0) then
             if(indone1 = '1') then
                 state <= SendPeakStreamChannelEnd;
-            else 
-                count <= count -1;
             end if;            
 
          elsif(nchannel = "0010") then
@@ -200,11 +202,8 @@ begin
             else
                 outwr <= '0';
             end if;
-            --if(count = 0) then
             if(indone2 = '1') then
                 state <= SendPeakStreamChannelEnd;
-            else 
-                count <= count -1;
             end if;            
 
          elsif(nchannel = "0011") then
@@ -215,11 +214,8 @@ begin
                 outwr <= '0';
             end if;
 
-            --if(count = 0) then
             if(indone3 = '1') then
                 state <= SendPeakStreamChannelEnd;
-            else 
-                count <= count -1;
             end if;            
 
          end if;    

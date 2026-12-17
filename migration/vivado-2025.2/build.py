@@ -15,7 +15,7 @@ from xml.etree import ElementTree as ET
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 SRC = ROOT / "vivado_project/src"
-BASE = "9daea7137366003c9f9bd4136867401667621ca6"
+BASE = "e5362db6a707fbeefb0d4760bc0c664f1f49e427"
 JESD = "jesd204_phy_1"
 TOP = "top_fmc228_pcie"
 
@@ -98,8 +98,6 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("output", type=Path, help="new build directory")
     ap.add_argument("--prepare-only", action="store_true", help="stage and hash the build inputs")
-    ap.add_argument("--omit-unused-counters", action="store_true",
-                    help="remove two unused readout counters from the staged VHDL")
     ap.add_argument("--retarget-pcs-clock", action="store_true",
                     help="retarget the four legacy PCS clock groups to the v17.0 MMCM")
     ap.add_argument("--trim-unused-amc-tx", action="store_true",
@@ -116,12 +114,6 @@ def main():
         shutil.copyfile(HERE / hook.name, hook)
         with (out / "build-input.txt").open("a") as receipt:
             print(f"post-route disabled TX trimming script {digest(hook)}", file=receipt)
-    if args.omit_unused_counters:
-        patch = out / "reports/unused-readout-counters.patch"
-        shutil.copyfile(HERE / patch.name, patch)
-        subprocess.run(["git", "apply", str(patch)], cwd=out, check=True)
-        with (out / "build-input.txt").open("a") as receipt:
-            print(f"staged readout patch {digest(patch)}", file=receipt)
     if args.retarget_pcs_clock:
         xdc = out / "src/constraints/imports/timing_fmc228_pcie.xdc"
         old = b"pcs_pma/U0/core_clocking_i/mmcm_adv_inst/CLKOUT0"
@@ -132,7 +124,6 @@ def main():
         xdc.write_bytes(data.replace(old, new))
         with (out / "build-input.txt").open("a") as receipt:
             print(f"staged PCS v17 clock-group XDC {digest(xdc)}", file=receipt)
-    if args.omit_unused_counters or args.retarget_pcs_clock:
         with (out / "inputs.tsv").open("w") as manifest:
             for role, library, rel, _ in rows():
                 print(role, library, rel, digest(out / "src" / rel), sep="\t", file=manifest)

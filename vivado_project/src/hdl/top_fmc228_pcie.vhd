@@ -39,6 +39,9 @@ use hep337dev.amc502.all;
 --use hep337dev.fmc228.all;
 
 entity top_fmc228_pcie is
+  generic (experimental_gate_ack : boolean := false;
+           uem_build_id : natural := 0;
+           use_recycled_v2 : boolean := false);
   port (
     clk100mhz1_p : in std_logic;
     clk100mhz1_n : in std_logic;
@@ -276,11 +279,13 @@ architecture behavioral of top_fmc228_pcie is
   signal gbe_stream_wren : std_logic_vector(1 downto 0);
   signal gbe_stream_busy : std_logic_vector(1 downto 0);
   signal gbe_stream_strobe : std_logic_vector(1 downto 0);
+  signal gbe_stream_abort : std_logic_vector(1 downto 0);
 
   type stream_data_array_t is array(1 downto 0) of std_logic_vector(31 downto 0);
   type stream_free_array_t is array(1 downto 0) of std_logic_vector(15 downto 0);
   
   signal gbe_stream_data : stream_data_array_t; --(1 downto 0);
+  signal stream_requested, stream_active_adc : std_logic;
   signal gbe_stream_free : stream_free_array_t; --(1 downto 0);
   
   signal udp_busy : std_logic_vector(1 downto 0);
@@ -395,9 +400,7 @@ architecture behavioral of top_fmc228_pcie is
   signal test_led : std_logic;
   signal jesd204_core_clk : std_logic;
   
-  signal adc_trig : std_logic;
-  signal self_trig_card0 : std_logic;
-
+  signal amc_trig : std_logic;
   signal fmc_card0_ack : std_logic;
 
   signal count : unsigned(31 downto 0);
@@ -413,7 +416,8 @@ generic (
     gateway : string := "192.168.40.1";
     jumpers : boolean := false;
     nstream : integer := 1;    
-    dhcp : boolean := false
+    dhcp : boolean := false;
+    experimental_gate_ack : boolean := false
   );
   port (
     busclk : in std_logic;
@@ -437,17 +441,24 @@ generic (
     gbe_stream_wren : in std_logic_vector(nstream-1 downto 0);
     gbe_stream_busy : out std_logic_vector(nstream-1 downto 0);
     gbe_stream_strobe : in std_logic_vector(nstream-1 downto 0);
+    gbe_stream_abort : in std_logic_vector(nstream-1 downto 0) := (others => '0');
     gbe_stream_data : in stream_data_array_t; --(nstream-1 downto 0);
-    gbe_stream_free : out stream_free_array_t --(nstream-1 downto 0)
+    gbe_stream_free : out stream_free_array_t;
+    stream_requested : out std_logic := '0';
+    stream_active_adc : in std_logic := '0'
   );
 end component;
 
 
 
   component fmc228_interface is
+  generic (experimental_gate_ack : boolean := false;
+           uem_build_id : natural := 0;
+           use_recycled_v2 : boolean := false);
   port (
     u : out std_logic_vector(2 downto 0);
     trig_in : in std_logic;
+    trig_in_card1 : in std_logic;
     trig_out : out std_logic;
 
     clk20mhz : in std_logic;
@@ -489,6 +500,7 @@ end component;
     gbe_stream_clk : in std_logic;
     gbe_stream_wren : out std_logic;
     gbe_stream_strobe : out std_logic;
+    gbe_stream_abort : out std_logic := '0';
     gbe_stream_dout : out std_logic_vector(31 downto 0);
     gbe_stream_free : in std_logic_vector(15 downto 0);
     gbe_stream_busy : in std_logic;
@@ -502,7 +514,7 @@ end component;
     adc_data2 : out std_logic_vector(63 downto 0);
     adc_data3 : out std_logic_vector(63 downto 0);
 
-    oself_trig : out std_logic;
+    amc_trig : out std_logic;
     oack : out std_logic;
 
     busclk : in std_logic;
@@ -512,7 +524,9 @@ end component;
 
     event_start_counter1 : in unsigned(3 downto 0);
     event_start_counter2 : in unsigned(3 downto 0);
-    event_start_counter3 : in unsigned(3 downto 0)
+    event_start_counter3 : in unsigned(3 downto 0);
+    stream_requested : in std_logic := '0';
+    stream_active_adc : out std_logic := '0'
     );
   end component;
 
@@ -825,6 +839,7 @@ begin
     iobus_ready => slave_ready(0)
   );
 
+  gbe_stream_abort(1) <= '0';
   gbe_imp : gbe_interface
   generic map (
     mac_address => "00:80:55:ec:00:0c",
@@ -833,7 +848,8 @@ begin
     gateway => "192.168.40.1",
     jumpers => false,
     nstream => 2,    
-    dhcp => false
+    dhcp => false,
+    experimental_gate_ack => experimental_gate_ack
   )
   port map (
     busclk => clk100mhz,
@@ -859,7 +875,10 @@ begin
     gbe_stream_wren => gbe_stream_wren,
     gbe_stream_busy => gbe_stream_busy,
     gbe_stream_strobe => gbe_stream_strobe,
+    gbe_stream_abort => gbe_stream_abort,
     gbe_stream_data => gbe_stream_data,
+    stream_requested => stream_requested,
+    stream_active_adc => stream_active_adc,
     gbe_stream_free => gbe_stream_free
 
   );
@@ -869,9 +888,14 @@ begin
 --
 
   fmc228_card0_imp : fmc228_interface
+  generic map (experimental_gate_ack => experimental_gate_ack,
+               uem_build_id => uem_build_id,
+               use_recycled_v2 => use_recycled_v2)
   port map (
     u => fmc_led,
-    trig_in => adc_trig, --fmc_trig_in, --amc_req1, --
+    -- Each input has its own two-stage synchronizer before the ADC mux.
+    trig_in => fmc_trig_in,
+    trig_in_card1 => fmc_trig_in_card1,
     trig_out => open,
 
     clk20mhz => clk20mhz,
@@ -909,14 +933,17 @@ begin
     rx_p => fmc228_rx_p,
     rx_n => fmc228_rx_n,
 
-    oself_trig => self_trig_card0,
+    amc_trig => amc_trig,
     oack => fmc_card0_ack,
 
     gbe_stream_clk => gbe_stream_clka,
     gbe_stream_wren => gbe_stream_wren(0), --fmc_card0_stream_wren, --
     gbe_stream_busy => gbe_stream_busy(0),
+    gbe_stream_abort => gbe_stream_abort(0),
     gbe_stream_strobe => gbe_stream_strobe(0), --fmc_card0_stream_strobe, --
     gbe_stream_dout => gbe_stream_data(0), --fmc_card0_stream_data(0), --
+    stream_requested => stream_requested,
+    stream_active_adc => stream_active_adc,
     gbe_stream_free => gbe_stream_free(0),
     udp_busy => udp_busy,
 
@@ -1000,7 +1027,7 @@ begin
 event_amc_imp : event_amc
   port map (
     clk => gbe_stream_clka,
-    intrig => adc_trig,
+    intrig => amc_trig,
 
     outreq1 => amc_req1,
     datain1 => fmc_card0_stream_data(0),
@@ -1268,15 +1295,6 @@ event_amc_imp : event_amc
 
     test_led <= not fmc_trig_in;     
 
-  process ( gbe_stream_clka ) begin
-     if ( gbe_stream_clka'event and gbe_stream_clka = '1' ) then
-        if ( fmc_trig_in = '1'  or self_trig_card0 = '1') then
-             adc_trig <= '1';
-        else
-             adc_trig <= '0';
-        end if;
-      end if;
-    end process;
 --end test
 
 

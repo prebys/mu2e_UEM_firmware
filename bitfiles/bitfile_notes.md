@@ -1,3 +1,5 @@
+See [verified bitfile checksums](checksums.json) for the archived images and observed rebuilds. `file_sha256` hashes the whole .bit file, including its header. `payload_sha256` hashes the configuration bytes carried by the .bit file. The rebuild records give the source commit, machine, operating system, Vivado version, and build configuration.
+
 top_fmc228_pcie_newAlgPeak_v7.bit:
 	Renamed from "top_fmc228_pcie_newAlgPeak_v7.bit"
 	Minh's original bitfile.
@@ -97,3 +99,39 @@ v26:
 
 v27.0
 12/22/2025: Redo timing logic with sumarea peak counts so it only counts down when there is valid FIFO data
+
+v27.1
+12/22/2025: Revert 27.0 (data would not send), increase RAM sizes of peakhigh and sumarea FIFOs to allow 50 peaks per subevent for 100 subevents
+
+v27.2
+02/16/2026: Further increase RAM size of sumarea_fifo from 32768 x 32 bits to 65536 x 32 bits. Max number of peakarea events increases from 5,461 to 10,922 peaks. Max amount of peak height events is unchanged from 27.1 at 16,384 peaks allowed.
+
+v27.3
+02/24/2026: *Disable* seemingly unused files in Vivado project, compile and check to see if code still works. (bitfile programming and minicom worked)
+
+v27.4
+02/24/2026: *Disable* unused IPs
+
+v27.5
+02/26/2026: *FULLY REMOVE* unused IPs and HDL files all from project
+* Note, v27.2, 27.3, 27.4, 27.5 are all bitwise identical
+
+v28.0
+02/26/2026: Remove raw data events from FPGA event chain to reduce UDP packet size
+This version also finally fixes the timing issues in the FPGA design coincidentally
+** This bitfile seems to fail sending events. It programs but my solution for taking the events out was naive I think.
+
+v28.1
+02/27/2026: Maybe fix one of the problems from v28.0, but I think I forgot to fix one problem.
+Also: remove card1 from the file. I suspect this will have problems too but we'll see.
+** Didn't work
+
+v28.2
+02/27/2026: Continue trying to fix the project with the removal of raw data and card1 modules.
+
+v28.4
+02/27/2026: Removed raw ADC waveforms from the UDP packets and removed support for the second FMC228 card. UDP readout now sends peak heights and areas from card 0 only. Confirmed working on the FPGA.
+
+v29
+12/11/2026 — `top_fmc228_pcie_v29.bit` adds the external trigger jack selector from firmware commit `ff01336`. With acquisition idle, `poke cf000078 0` selects the accelerator on FMC 0, the power-up default. `poke cf000078 1` selects the test generator on FMC 1. Use `peek cf000078` to verify the selection and mask `cf00003c = 7f` to enable external triggering. FMC 0 records the data for either selection.
+Vivado 2016.2 completed synthesis, routing and bitstream generation on `mu2euem`. Routed timing for constrained paths passed with +0.047 ns setup slack and +0.043 ns hold slack. Bench qualification is pending.

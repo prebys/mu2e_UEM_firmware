@@ -27,6 +27,8 @@ proc build {python mode} {
     set_property XPM_LIBRARIES XPM_MEMORY $project
     config_ip_cache -disable_cache
     set design [get_filesets sources_1]
+    # Preserve the three generics recorded by the crate-tested 2016.2 build.
+    set_property generic {experimental_gate_ack=true uem_build_id=1797442437 use_recycled_v2=true} $design
     set constraint_set [get_filesets constrs_1]
     set synth [get_runs synth_1]
     set impl [get_runs impl_1]
