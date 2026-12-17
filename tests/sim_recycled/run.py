@@ -88,6 +88,58 @@ def directed():
         yield case(f"recycle-{pos}-{value}", x, pulses)
 
 
+def pipelined():
+    """v29.12 pipelined_v2_timing/fifo.py cases, with hand-selected minima."""
+    def case(name, samples, peaks=(), level=-100, abort=False):
+        # Integrate the union of [peak quartet - 2, peak quartet + 8).
+        # Each merged area retains all of its independent height records.
+        windows = []
+        for peak in peaks:
+            first = max(0, peak // 4 * 4 - 8)
+            stop = min(len(samples), peak // 4 * 4 + 32)
+            if windows and first <= windows[-1][1]:
+                windows[-1][1] = stop
+                windows[-1][2].append(peak)
+            else:
+                windows.append([first, stop, [peak]])
+        return name, samples, records(samples, windows), level, abort
+
+    for lane in range(4):
+        for start in (64, 128):
+            x = [16] * (start + 64)
+            p = start + lane
+            x[p-3:p+2] = [-5799, -5840, -5920, -6001, -6001]
+            yield case(f"tie-{start}-{lane}", x, [p], -5600)
+        x = [0] * 128
+        p = 124 + lane
+        x[p-4:p+1] = [-5601, -5602, -5603, -5610, -5701]
+        yield case(f"last-{lane}", x, [p], -5600)
+    for gap in (8, 12, 20, 36, 40, 44, 48, 80):
+        x = [0] * 224
+        for p in (65, 65 + gap):
+            x[p-1:p+4] = [-760, -1951, -950, -760, -640]
+        yield case(f"pair-{gap}", x, [65, 65 + gap])
+    x = [0] * 64 + [-5500] * 8 + [0] * 56
+    yield case("cut-reject", x, [], -5600)
+    yield case("cut-accept", x, [64])
+    yield case("clear", x, abort=True)
+    yield case("empty", [])
+    yield case("quiet", [64] * 128)
+    # A tag beyond 16 bits catches accidental truncation in a long gate.
+    x = [0] * (2**18 + 160)
+    x[-68:-64] = [-860, -2201, -2200, -788]
+    yield case("long", x, [len(x) - 67])
+
+    # Equal-depth controls with a fast descent and an 848 ns ramp.
+    x = [0] * 100000
+    peaks = list(range(848, len(x), 1696))
+    for p in peaks:
+        x[p-3:p+2] = [-5620, -5998, -6340, -7680, -6740]
+    yield case("periodic-fast", x, peaks, -5600)
+    x = [-16 * max(0, 480 - abs(i % 1696 - 848) * 480 // 848) for i in range(100000)]
+    yield case("slow-ramp-exclusion", x, [], -5600)
+
+
 def vectors(directory):
     raw = (directory / "raw.i16le").read_bytes()
     for c in json.loads((directory / "cases.json").read_text()):
@@ -157,8 +209,11 @@ def main():
     parser.add_argument("--trains", type=Path, help="optional archived D24B6 vector directory")
     parser.add_argument("--windows", type=Path, help="optional recorded regression vector directory")
     parser.add_argument("--netlist", action="store_true", help="simulate GHDL synthesis output")
+    parser.add_argument("--pipelined-v2", action="store_true", help="v29.12 pipelined detector cases")
     args = parser.parse_args()
-    suites = {"directed": list(directed())}
+    if args.pipelined_v2 and (args.trains or args.windows):
+        parser.error("--trains and --windows expect the earlier area algorithm")
+    suites = {"pipelined": list(pipelined())} if args.pipelined_v2 else {"directed": list(directed())}
     if args.trains:
         suites["train"] = list(trains(args.trains))
     if args.windows:

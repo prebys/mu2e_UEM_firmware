@@ -19,7 +19,8 @@ entity reader_tb is
     raw4 : boolean := false;
     reset_bank : natural range 0 to 3 := 0;
     retained : natural := 0;
-    include_buffer : boolean := false
+    include_buffer : boolean := false;
+    use_recycled_v2 : boolean := false
   );
 end entity;
 
@@ -64,7 +65,7 @@ begin
   bus_clk <= not bus_clk after 5 ns;
 
   dut : entity hep337dev.fmc228_interface
-    generic map (experimental_gate_ack => true)
+    generic map (experimental_gate_ack => true, use_recycled_v2 => use_recycled_v2)
     port map (
       u => open, trig_in => fmc0, trig_in_card1 => fmc1, trig_out => open,
       clk20mhz => '0', bco => (others => '0'),
@@ -217,8 +218,18 @@ begin
       bus_port <= ('0', '0', '0', addr, "1111", x"00000000");
     end procedure;
 
+    variable stimulus : natural := 0;
+    procedure mark_stimulus is
+    begin
+      stimulus := stimulus + 1;
+      if use_recycled_v2 then
+        report "RESET_CASE " & natural'image(stimulus);
+      end if;
+    end procedure;
+
     procedure fire is
     begin
+      mark_stimulus;
       fmc0 <= '1';
       wait for 50 ns;
       fmc0 <= '0';
@@ -236,6 +247,7 @@ begin
 
     procedure csr_reset is
     begin
+      mark_stimulus;
       poke(x"cf000038", x"80000001");
       rx_n <= x"00";
       wait for 4 us;

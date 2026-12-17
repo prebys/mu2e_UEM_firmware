@@ -4,12 +4,14 @@ This recipe builds the crate-tested, pipelined v29.12 firmware for `xc7k420tffg1
 
 ## Run
 
-Use Python 3.10+, Git and Vivado 2025.2 with licensed Kintex-7 support. Set `VIVADO` to its executable if it is outside PATH. Run from the repository root and choose a fresh output directory outside any checkout.
+Use Python 3.10+, Git, Bash, GHDL and Vivado 2025.2 with licensed Kintex-7 support, XSim and updatemem. Set `GHDL` and `VIVADO` to absolute executable paths if needed. Run from the repository root and choose a fresh output directory outside any checkout.
 
 ```sh
 python3 migration/vivado-2025.2/build.py --retain-jesd \
-    --retarget-pcs-clock --trim-unused-amc-tx /tmp/uem-v29.12-2025.2
+    --retarget-pcs-clock --trim-unused-amc-tx /var/tmp/uem-v29.12-2025.2
 ```
+
+Every normal launch runs the [candidate regression](REGRESSION.md). Check `regression/results.json` and the process exit status before using an image. **The pinned v29.12 RTL fails the FIFO reset checks.** Compilation can still produce a diagnostic image. Running the staged Tcl alone omits the regression.
 
 Use `--prepare-only` to verify and stage the same source inputs without invoking Vivado. The retained mode uses the original UEM JESD v3.1 checkpoint because the current JESD catalog does not support this 7-series part. The other five IPs are managed by 2025.2.
 

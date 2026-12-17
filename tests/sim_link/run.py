@@ -22,7 +22,7 @@ from sim_timing.format_check import adc_groups, record
 from sim_udp.verify import check_frames
 
 
-def compile_design(out, simulator, recycled=False):
+def compile_design(out, simulator, recycled=False, observe_fifo=False):
     exe = os.environ.get(simulator.upper(), simulator)
     print(command([exe, "--version"], "version.log").splitlines()[0], flush=True)
     if simulator == "ghdl":
@@ -36,7 +36,9 @@ def compile_design(out, simulator, recycled=False):
         simulate = [exe, *opts, f"--work=work:{out / 'work'}", "--ieee-warnings=off-at-0", "-e"]
         run = ["link_tb", "-r", "--exit-severity=error", "link_tb"]
 
-    models = HERE.parent / "sim_udp/fifo_models.vhd"
+    models = [HERE.parent / "sim_udp/fifo_models.vhd"]
+    if observe_fifo:
+        models.append(HERE / "fifo_observer.vhd")
     readers = [HDL / "recycled_peak.vhd", HDL / "recycled_area_fifo.vhd",
                HDL / "peakfinding.vhd", HDL / "peakdata_stream.vhd"]
 
@@ -50,7 +52,7 @@ def compile_design(out, simulator, recycled=False):
     units = [*UNITS, "iobus_interface", "fmc228", "adc_spi", "lmk_spi", "hmc_spi",
              "uem_acquisition_settings", "sumarea_module"]
     analyze_lib("hep337dev", [*(HDL / (u + ".vhd") for u in units),
-                             HERE / "jesd_model.vhd", models, *readers, HDL / "fmc228_interface.vhd"])
+                             HERE / "jesd_model.vhd", *models, *readers, HDL / "fmc228_interface.vhd"])
     command([*analyze, HERE / "link_tb.vhd"], "bench.log")
     return lambda phase, raw4=False: [*simulate, f"-gphase_ps={phase}",
                                       f"-graw4_test={str(raw4).lower()}",
@@ -76,7 +78,19 @@ def packet(number, sub, nsub, raw, channels):
     return struct.pack(f"<{len(words)}I", *words)
 
 
-def pulse_record(pulse, start, recycled):
+def pulse_record(pulse, start, recycled, pipelined=False):
+    if pipelined:
+        # v29.12 pipelined_v2_timing/link.sh oracle. Each isolated pulse
+        # has two preceding and seven following quartets around its minimum.
+        samples = [x for row in pulse for x in row]
+        offset, lane = divmod(samples.index(min(samples)), 4)
+        assert 0 <= offset <= 2
+        padding = (2 - offset) * 4
+        window = [32] * padding + samples + [32] * (40 - padding - len(samples))
+        assert len(window) == 40
+        tick = start + offset + 2
+        return record(lane, min(samples), sum(window), sum(window[:9 + lane]),
+                      tick, tick - 2, tick + 8)
     if recycled:
         # Threshold -500. Sample 5 opens the window two words before
         # this fixture. The last four samples confirm release at 12.
@@ -90,7 +104,7 @@ def pulse_record(pulse, start, recycled):
     return record(3, pulse[3][3], full, full, tick, tick - 1, tick)
 
 
-def expected(recycled=False):
+def expected(recycled=False, pipelined=False):
     # Five equal ADC3 pulses spaced by 32 ADC clocks. Vary the quota, raw
     # enable and first tick across gates, retaining continuous event IDs.
     pulse = [row[3] for row in adc_groups()[18:22]]
@@ -99,7 +113,7 @@ def expected(recycled=False):
     for i in range(5):
         start = 18 + 32 * i
         waveform[start:start + 4] = pulse
-        records.append(pulse_record(pulse, start, recycled))
+        records.append(pulse_record(pulse, start, recycled, pipelined))
     number = 0
     for quota, groups, first in [(1, 192, 0), (2, 0, 0), (50, 192, 8), (50, 192, 8)]:
         for sub in range(5):
@@ -114,7 +128,7 @@ def expected(recycled=False):
             yield packet(number, sub, 5, raw, [[], [], [], peaks])
 
 
-def expected_fe(recycled=False):
+def expected_fe(recycled=False, pipelined=False):
     def window(first, count, single=None):
         if single is None:
             raw = [0x52415734, count << 16 | 15, first]
@@ -136,7 +150,7 @@ def expected_fe(recycled=False):
     for ch in range(4):
         for i in range(25):
             start = 160 + 4 * ch + 32 * i
-            peaks[ch].append(pulse_record(pulse, start, recycled))
+            peaks[ch].append(pulse_record(pulse, start, recycled, pipelined))
     empty = [()] * 4
     yield packet(1, 0, 1, window(0, 128), peaks)
     yield packet(2, 0, 2, window(2, 3), empty)
@@ -145,7 +159,7 @@ def expected_fe(recycled=False):
     yield packet(5, 0, 1, window(0, 3, single=2), empty)
 
 
-def run_phase(out, phase, simulate, raw4=False, recycled=False):
+def run_phase(out, phase, simulate, raw4=False, recycled=False, pipelined=False):
     work = out / (f"raw4-{phase}" if raw4 else f"phase-{phase}")
     work.mkdir()
     os.chdir(work)
@@ -157,7 +171,8 @@ def run_phase(out, phase, simulate, raw4=False, recycled=False):
         line for line in text.splitlines()
         if not ('NUMERIC_STD."<="' in line and re.search(r"(?:@| )(?:2|6|10|14)ns[+:]", line))
     ))
-    check_frames(list(expected_fe(recycled) if raw4 else expected(recycled)), 0, text)
+    oracle = expected_fe if raw4 else expected
+    check_frames(list(oracle(recycled, pipelined)), 0, text)
     wire = Path("wire.hex").read_text()
     rows = wire.splitlines()
     for row in rows:
@@ -176,21 +191,27 @@ def main():
         raise RuntimeError("Run without Python assertion optimization")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--simulator", choices=["ghdl", "nvc"], default="ghdl")
-    parser.add_argument("--recycled-v2", action="store_true", help="exercise Recycled v2 on all channels")
+    detector = parser.add_mutually_exclusive_group()
+    detector.add_argument("--recycled-v2", action="store_true", help="exercise the earlier Recycled v2 detector")
+    detector.add_argument("--pipelined-v2", action="store_true", help="exercise the v29.12 pipelined detector")
+    parser.add_argument("--observe-fifo", action="store_true", help="trace FIFO pins for the reset checker")
     parser.add_argument("--phase-ps", type=int, choices=range(500, 8000, 1000),
-                        help="run just one GMII phase in both trigger modes")
+                        action="append", help="select GMII phase(s) in both trigger modes, repeatable")
     parser.add_argument("out", nargs="?", type=Path, help="new directory for source adapters, logs and wire captures")
     args = parser.parse_args()
+    if args.observe_fifo and (not args.pipelined_v2 or args.simulator != "ghdl"):
+        parser.error("--observe-fifo requires --pipelined-v2 and GHDL")
     out = args.out.resolve() if args.out else Path(tempfile.mkdtemp(prefix="uem-link-"))
     if args.out:
         out.mkdir()
     print("Link simulation output in", out, flush=True)
     os.chdir(out)
-    simulate = compile_design(out, args.simulator, args.recycled_v2)
-    phases = [args.phase_ps] if args.phase_ps else range(500, 8000, 1000)
+    simulate = compile_design(out, args.simulator, args.recycled_v2 or args.pipelined_v2, args.observe_fifo)
+    phases = args.phase_ps or range(500, 8000, 1000)
     runs = []
     for raw4 in (False, True):
-        mode_runs = [run_phase(out, phase, simulate, raw4, args.recycled_v2) for phase in phases]
+        mode_runs = [run_phase(out, phase, simulate, raw4, args.recycled_v2, args.pipelined_v2)
+                     for phase in phases]
         assert len({row["wire_sha256"] for row in mode_runs}) == 1
         runs.extend(mode_runs)
     (out / "results.json").write_text(json.dumps(runs, indent=2) + "\n")

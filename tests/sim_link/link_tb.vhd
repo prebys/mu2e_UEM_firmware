@@ -121,6 +121,7 @@ begin
     end procedure;
   begin
     wait on gates;
+    report "GATE_START " & natural'image(gates) & " " & integer'image(now / 1 ps);
     if raw4_test then
       advance(7);
       for tick in 0 to 127 loop

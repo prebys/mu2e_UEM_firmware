@@ -131,6 +131,11 @@ def main():
     if args.prepare_only:
         return 0
 
+    from regression import candidate
+    return candidate(out, args, run_vivado)
+
+
+def run_vivado(out, args):
     exe = shutil.which(os.environ.get("VIVADO", "vivado"))
     if not exe:
         print("GAP: Vivado 2025.2 unavailable. Prepared inputs only.")
