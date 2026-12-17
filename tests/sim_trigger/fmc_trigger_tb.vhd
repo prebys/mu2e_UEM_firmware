@@ -14,7 +14,9 @@ entity fmc_trigger_tb is
     build_id : natural := 1234;
     minor : natural := 11;
     data_format : natural := 2;
-    features : natural := 255
+    features : natural := 255;
+    use_recycled_v2 : boolean := false;
+    use_sample_replay : boolean := false
   );
 end entity;
 
@@ -39,7 +41,8 @@ begin
   bus_clk <= not bus_clk after 5 ns;
 
   dut : entity hep337dev.fmc228_interface
-    generic map (experimental_gate_ack => use_ack, uem_build_id => build_id)
+    generic map (experimental_gate_ack => use_ack, uem_build_id => build_id,
+                 use_recycled_v2 => use_recycled_v2, use_sample_replay => use_sample_replay)
     port map (
       stream_requested => stream_on, stream_active_adc => stream_active,
       u => open, trig_in => fmc0, trig_in_card1 => fmc1, trig_out => open,

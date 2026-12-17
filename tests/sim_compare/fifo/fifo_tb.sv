@@ -157,13 +157,124 @@ module fifo_case #(parameter ID = 0, WIDTH = 64, DEPTH = 1024) (output reg done)
     end
 endmodule
 
+// Recycled v2 uses this 64-to-32 core for heights and both area banks.
+// Exercise the actual reset and clock periods separately from the long
+// reset / asynchronous rate stress test above. Stop idle clocks once done.
+module fifo_recovery_case #(parameter integer PHASE_PS = 500) (output reg done = 0);
+    reg rst = 0, wr_clk = 0, rd_clk = 0, wr_en = 0, rd_en = 0;
+    reg [63:0] din = 0;
+    wire [31:0] dout;
+    wire full, empty, valid;
+    integer cold, occupied, rearmed;
+
+    peakhigh_fifo dut (.rst(rst), .wr_clk(wr_clk), .rd_clk(rd_clk), .din(din),
+        .wr_en(wr_en), .rd_en(rd_en), .dout(dout), .full(full), .empty(empty), .valid(valid));
+
+    initial while (!done) #2 wr_clk = ~wr_clk;
+    initial begin
+        #(PHASE_PS * 0.001);
+        while (!done) begin
+            rd_clk = 1;
+            #4 rd_clk = 0;
+            #4;
+        end
+    end
+
+    // Drive on falling edges so each 24 ns pulse covers six WR and three RD
+    // edges. Rapid rearm leaves exactly 48 ns low between reset pulses.
+    task automatic pulse;
+        begin
+            rst = 1;
+            repeat (6) @(negedge wr_clk);
+            if (full !== 1 || empty !== 1)
+                $fatal(1, "phase %0d ps: short reset flags full=%b empty=%b", PHASE_PS, full, empty);
+            rst = 0;
+        end
+    endtask
+
+    // Require a visible queued record even when it will be discarded by
+    // reset. Otherwise a missing seed could make the stale-data check pass.
+    task automatic put(input [63:0] word);
+        begin
+            din = word;
+            wr_en = 1;
+            @(posedge wr_clk);
+            if (full !== 0) $fatal(1, "phase %0d ps: blocked write", PHASE_PS);
+            #1 wr_en = 0;
+            repeat (12) @(negedge rd_clk);
+            if (empty !== 0) $fatal(1, "phase %0d ps: missing write", PHASE_PS);
+        end
+    endtask
+
+    // Count FULL recovery in WR cycles. An early FULL release never shortens
+    // the 30-RD-clock guard. Assert WR_EN at +240 ns and sample at +242 ns.
+    task automatic first_write(input [63:0] word, output integer ready);
+        integer i;
+        begin
+            ready = 0;
+            for (i = 1; i <= 60; i = i+1) begin
+                @(negedge wr_clk);
+                if (full === 0 && ready == 0) ready = i;
+            end
+            if (full !== 0 || empty !== 1 || valid !== 0)
+                $fatal(1, "phase %0d ps: FIFO not ready at +240 ns", PHASE_PS);
+            put(word);
+        end
+    endtask
+
+    task automatic check_pair(input [63:0] word);
+        integer i;
+        begin
+            for (i = 0; i < 2; i = i+1) begin
+                @(negedge rd_clk);
+                if (empty !== 0) $fatal(1, "phase %0d ps: missing half %0d", PHASE_PS, i);
+                rd_en = 1;
+                @(posedge rd_clk);
+                #1;
+                if (valid !== 1 || dout !== (i == 0 ? word[63:32] : word[31:0]))
+                    $fatal(1, "phase %0d ps: half %0d of %h got %h valid=%b", PHASE_PS, i, word, dout, valid);
+            end
+            rd_en = 0;
+            repeat (8) @(negedge rd_clk);
+            if (empty !== 1 || valid !== 0)
+                $fatal(1, "phase %0d ps: residual data after pair", PHASE_PS);
+        end
+    endtask
+
+    initial begin
+        #200;
+        @(negedge wr_clk);
+        pulse();
+        first_write(64'hdeadbeef_bad0cafe, cold); // Leave stale data queued.
+        @(negedge wr_clk);
+        pulse();
+        first_write(64'h10203040_57689abc, occupied);
+        check_pair(64'h10203040_57689abc);
+        @(negedge wr_clk);
+        put(64'hfacefeed_01234567); // Rapid rearm must also flush an occupied FIFO.
+        @(negedge wr_clk);
+        pulse();
+        repeat (12) @(negedge wr_clk);
+        pulse();
+        first_write(64'hfedcba98_76543210, rearmed);
+        check_pair(64'hfedcba98_76543210);
+        $display("FIFO_RECOVERY_PASS phase_ps=%0d cold=%0d occupied=%0d rearmed=%0d",
+                 PHASE_PS, cold, occupied, rearmed);
+        done = 1;
+    end
+endmodule
+
 module fifo_tb;
+    wire [7:0] recovery_done;
+    for (genvar phase = 0; phase < 8; phase = phase+1) begin : recovery
+        fifo_recovery_case #(500 + 1000*phase) probe(recovery_done[phase]);
+    end
     wire raw_done, peak_done, area_done;
     fifo_case #(0, 64, 1024) raw_fifo(raw_done);
     fifo_case #(1, 64, 16384) peak_fifo(peak_done);
     fifo_case #(2, 32, 65536) area_fifo(area_done);
     initial begin
-        wait (raw_done && peak_done && area_done);
+        wait (raw_done && peak_done && area_done && (&recovery_done));
         $display("FIFO_SUITE_PASS");
         $finish;
     end

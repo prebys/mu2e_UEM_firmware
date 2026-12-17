@@ -116,6 +116,29 @@ def compare_core(out, name, source, mode, required, errors):
     return entry
 
 
+def wizard(out):
+    # wizard.tcl checks all four lanes and live settings before generation.
+    # Bind that live IP to the exact XCI delivered to this project.
+    with (out / "reports/uem_gtx_rx.tsv").open(newline="") as stream:
+        props = dict(csv.reader(stream, delimiter="\t"))
+    path = Path(props["IP_FILE"]).resolve()
+    if not path.is_relative_to(out) or path.name != "uem_gtx_rx.xci":
+        raise ValueError(f"unexpected Wizard IP_FILE {path}")
+    inst = json.loads(path.read_text())["ip_inst"]
+    params = inst["parameters"]
+    release = params["runtime_parameters"]["SWVERSION"][0]["value"]
+    part = {k: v[0]["value"] for k, v in params["project_parameters"].items()}
+    if (release != "2025.2" or inst["xci_name"] != "uem_gtx_rx"
+            or not equal(props["IS_LOCKED"], "false")
+            or props["IPDEF"] != "xilinx.com:ip:gtwizard:3.6"
+            or inst["component_reference"] != props["IPDEF"] or str(inst["ip_revision"]) != "18"
+            or [part.get(k) for k in ("DEVICE", "PACKAGE", "SPEEDGRADE")] != ["xc7k420t", "ffg1156", "-2"]):
+        raise ValueError("unexpected GTX identity, release, part or lock state")
+    return {"file": str(path.relative_to(out)), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "to": props["IPDEF"], "locked": props["IS_LOCKED"], "release": release,
+            "revision": inst["ip_revision"], "part": part}
+
+
 def audit(out, mode):
     reports = out / "reports"
     required = json.loads((reports / "original/required.json").read_text())
@@ -123,7 +146,10 @@ def audit(out, mode):
     errors = []
     for name, source in COMPONENTS.items():
         try:
-            records[name] = compare_core(out, name, source, mode, required[name], errors)
+            if name == JESD and mode == "gtx":
+                records["uem_gtx_rx"] = wizard(out)
+            else:
+                records[name] = compare_core(out, name, source, mode, required[name], errors)
         except (OSError, ValueError, KeyError, IndexError, ET.ParseError) as exc:
             errors.append(f"{name}: cannot verify the upgraded customization: {exc}")
     (reports / "ip-comparison.json").write_text(json.dumps({"ips": records, "errors": errors}, indent=2) + "\n")

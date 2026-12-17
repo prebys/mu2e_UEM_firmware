@@ -1,0 +1,249 @@
+--- a/jesd204_adc.vhd
++++ b/jesd204_adc.vhd
+@@ -98,28 +98,9 @@
+   end component;
+
+-  component ilas
+-  port (
+-    clk : in std_logic;
+-    data_in : in std_logic_vector(31 downto 0);
+-    charisk_in : in std_logic_vector(3 downto 0);
+-    sync : in std_logic;
+-    scram_en : in std_logic;
+-    busy : out std_logic;
+-    rxcommaalign : out std_logic;
+-    hold : in std_logic;
+-    cgs : out std_logic;
+-    align : out std_logic;
+-    lane_align : out std_logic_vector(1 downto 0);
+-    lane_offset : out std_logic_vector(5 downto 0);
+-    data_out : out std_logic_vector(31 downto 0);
+-    charisk_out : out std_logic_vector(3 downto 0);
+-    user_data : out std_logic
+-  );
+-  end component;
+-
+   signal reset_pipe : std_logic_vector(7 downto 0) := "00000000";
+
+   signal rxcommaalign : std_logic;
+-  signal rx_comma_align : std_logic_vector(3 downto 0);
++  signal training : std_logic;
++  signal commas, clean : std_logic_vector(3 downto 0);
+   signal rx_reset_done : std_logic;
+   signal rx_reset_gt : std_logic;
+@@ -137,5 +118,4 @@
+
+   signal hold : std_logic := '0';
+-  signal cgs : std_logic_vector(3 downto 0);
+   signal align : std_logic_vector(3 downto 0);
+   type align_array_t is array(3 downto 0) of std_logic_vector(1 downto 0);
+@@ -193,16 +173,29 @@
+   );
+
++  cgs_control : entity work.uem_cgs
++    port map (
++      core_clk => core_clk, bus_clk => clk, reset => reset,
++      request => align_cgs, rx_ready => rx_reset_done,
++      commas => commas, clean => clean, lane_busy => sync_busy,
++      user_data => user_data, comma_enable => rxcommaalign,
++      training => training, busy => align_busy, data_valid => adc_dv
++    );
++  sync <= not training;
++
+   g_ilas: for i in 0 to 3 generate
+-    ilas_imp : ilas
++    -- A 32-bit word carries four consecutive decoded characters.
++    commas(i) <= '1' when gt_rxdata(i) = x"BCBCBCBC" and
++                          gt_rxcharisk(i) = "1111" and gt_rxnotintable(i) = "0000" else '0';
++    clean(i) <= '1' when commas(i) = '1' and gt_rxdisperr(i) = "0000" else '0';
++
++    ilas_imp : entity work.ilas
+     port map (
+       clk => core_clk,  -- 250 MHz
+       data_in => gt_rxdata(i),
+       charisk_in => gt_rxcharisk(i),
+-      sync => align_cgs,
++      training => training,
+       scram_en => enable_descrambler,
+       busy => sync_busy(i),
+-      rxcommaalign => rx_comma_align(i),
+       hold => hold,
+-      cgs => cgs(i),
+       align => align(i),
+       lane_align => lane_align(i),
+@@ -228,12 +221,6 @@
+       if ( reset = '1' ) then
+         reset_pipe <= ( 7 => '1', others => '0' );
+-        adc_dv <= '0';
+       else
+         reset_pipe <= '0' & reset_pipe(7 downto 1);
+-        if ( user_data = "1111" ) then
+-          adc_dv <= '1';
+-        else
+-          adc_dv <= '0';
+-        end if;
+       end if;
+
+@@ -242,8 +229,4 @@
+
+   hold <= '0' when align = "1111" else '1';
+-  align_busy <= '0' when sync_busy = "0000" else '1';
+-  rxcommaalign <= '0' when rx_comma_align = "0000" else '1';
+-  sync <= not rxcommaalign;
+-
+   rx_sys_reset <= reset_pipe(0);
+   rx_reset_gt <= reset_pipe(7);
+--- a/ilas.vhd
++++ b/ilas.vhd
+@@ -29,10 +29,8 @@
+     data_in : in std_logic_vector(31 downto 0);
+     charisk_in : in std_logic_vector(3 downto 0);
+-    sync : in std_logic;
++    training : in std_logic;
+     scram_en : in std_logic;
+     busy : out std_logic;
+-    rxcommaalign : out std_logic;
+     hold : in std_logic;
+-    cgs : out std_logic;
+     align : out std_logic;
+     lane_align : out std_logic_vector(1 downto 0);
+@@ -108,8 +106,8 @@
+   signal data_pipe : std_logic_vector(63 downto 0);
+   signal charisk_pipe : std_logic_vector(7 downto 0);
+-  type state_t is ( Idle, AlignChar, AlignLane, Waiting, Done );
++  type state_t is ( Idle, AlignLane, Waiting, Done );
+   signal state : state_t := Idle;
+   signal byte_align : std_logic_vector(1 downto 0) := "00";
+-  signal word_offset : unsigned(5 downto 0);
++  signal word_offset : unsigned(5 downto 0) := (others => '0');
+
+   constant elastic_buffer_size : integer := 32;
+@@ -165,77 +163,56 @@
+   process ( clk ) begin
+     if ( clk'event and clk = '1' ) then
+-      case state is
+-        when Idle =>
+-          if ( sync = '1' ) then
++      -- Re-arm all lanes together, including a retry after a missing /R/.
++      -- Ignore every marker until the ADC controller releases SYNC~.
++      if training = '1' then
++        busy <= '1';
++        byte_align <= (others => '0');
++        word_offset <= (others => '0');
++        ilas_mf_counter <= "000";
++        aligned <= '0';
++        state <= AlignLane;
++      else
++        case state is
++          when Idle =>
++            busy <= '0';
++          when AlignLane =>
+             busy <= '1';
+-            byte_align <= ( others => '0' );
+-            word_offset <= ( others => '0' );
+-            cgs <= '0';
+-            ilas_mf_counter <= "000";
+-            rxcommaalign <= '1';
+-            aligned <= '0';
+-            state <= AlignChar;
+-          else
+-            rxcommaalign <= '0';
+-            busy <= '0';
+-          end if;
+-        when AlignChar =>
+-          busy <= '1';
+-          if ( charisk_in = "1111" and data_in = x"bcbcbcbc" ) then
+-            cgs <= '1';
+-            rxcommaalign <= '0';
+-            state <= AlignLane;
+-          else
+-            cgs <= '0';
+-            rxcommaalign <= '1';
+-            state <= AlignChar;
+-          end if;
+-        when AlignLane =>
+-          busy <= '1';
+-          rxcommaalign <= '0';
+-          cgs <= '1';
+---
+---  We sometimes seem to get words that look like 1cbc1cbc where it is the
+---  last /R/ character that signals the start of the frame.
+---
+-          if ( charisk_in(3) = '1' and data_in(31 downto 24) = x"1c" ) then
+-            byte_align <= "11";
+-            aligned <= '1';
+-            state <= Waiting;
+-          elsif ( charisk_in(2) = '1' and data_in(23 downto 16) = x"1c" ) then
+-            byte_align <= "10";
+-            aligned <= '1';
+-            state <= Waiting;
+-          elsif ( charisk_in(1) = '1' and data_in(15 downto 8) = x"1c" ) then
+-            byte_align <= "01";
+-            aligned <= '1';
+-            state <= Waiting;
+-          elsif ( charisk_in(0) = '1' and data_in(7 downto 0) = x"1c" ) then
+-            byte_align <= "00";
+-            aligned <= '1';
+-            state <= Waiting;
+-          end if;
+-        when Waiting =>
+-          busy <= '1';
+-          rxcommaalign <= '0';
+-          cgs <= '1';
+-          word_offset <= word_offset + 1;
+-          if ( lane_data(31 downto 24) = x"7c" and lane_charisk(3) = '1' ) then
+-            ilas_mf_counter <= ilas_mf_counter + 1;
+-          end if;
+-          if ( hold = '0' ) then
+-            state <= Done;
+-          end if;
+-        when Done =>
+-          rxcommaalign <= '0';
+-          cgs <= '1';
+-          busy <= '1';
+-          if ( lane_data(31 downto 24) = x"7c" and lane_charisk(3) = '1' ) then
+-            ilas_mf_counter <= ilas_mf_counter + 1;
+-          end if;
+-          if ( sync = '0' and ilas_mf_counter = "100" ) then
+-            state <= Idle;
+-          end if;
+-      end case;
++            -- When several /R/ markers occur, use the last one.
++            if ( charisk_in(3) = '1' and data_in(31 downto 24) = x"1c" ) then
++              byte_align <= "11";
++              aligned <= '1';
++              state <= Waiting;
++            elsif ( charisk_in(2) = '1' and data_in(23 downto 16) = x"1c" ) then
++              byte_align <= "10";
++              aligned <= '1';
++              state <= Waiting;
++            elsif ( charisk_in(1) = '1' and data_in(15 downto 8) = x"1c" ) then
++              byte_align <= "01";
++              aligned <= '1';
++              state <= Waiting;
++            elsif ( charisk_in(0) = '1' and data_in(7 downto 0) = x"1c" ) then
++              byte_align <= "00";
++              aligned <= '1';
++              state <= Waiting;
++            end if;
++          when Waiting =>
++            busy <= '1';
++            word_offset <= word_offset + 1;
++            if ( lane_data(31 downto 24) = x"7c" and lane_charisk(3) = '1' ) then
++              ilas_mf_counter <= ilas_mf_counter + 1;
++            end if;
++            if ( hold = '0' ) then
++              state <= Done;
++            end if;
++          when Done =>
++            busy <= '1';
++            if ( lane_data(31 downto 24) = x"7c" and lane_charisk(3) = '1' ) then
++              ilas_mf_counter <= ilas_mf_counter + 1;
++            end if;
++            if ( ilas_mf_counter = "100" ) then
++              state <= Idle;
++            end if;
++        end case;
++      end if;
+
+       data_pipe <= data_in & data_pipe(63 downto 32);

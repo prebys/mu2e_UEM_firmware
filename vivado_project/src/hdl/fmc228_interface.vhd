@@ -34,7 +34,8 @@ use work.uem_profile.all;
 entity fmc228_interface is
   generic (experimental_gate_ack : boolean := false;
            uem_build_id : natural := 0;
-           use_recycled_v2 : boolean := false);
+           use_recycled_v2 : boolean := false;
+           use_sample_replay : boolean := false);
   port (
     u : out std_logic_vector(2 downto 0);
     trig_in : in std_logic;
@@ -404,6 +405,9 @@ end component;
   constant address_raw_control : std_logic_vector(15 downto 0) := x"009c";
   constant address_raw_first_tick : std_logic_vector(15 downto 0) := x"00a0";
 
+  signal selected_ch3 : std_logic_vector(63 downto 0);
+  signal replay_status, replay_crc : std_logic_vector(31 downto 0);
+  signal replay_ready : std_logic_vector(63 downto 0);
   signal bus_profile, adc_profile : settings_t;
   signal config_status, readout_submax : std_logic_vector(31 downto 0);
   signal profile_write, source_change, decision_busy, stream_enabled : std_logic;
@@ -622,7 +626,8 @@ begin
                    when masked_address = base_address else '0';
 
   config_gen : entity work.uem_acquisition_settings
-    generic map (experimental_gate_ack => experimental_gate_ack)
+    generic map (experimental_gate_ack => experimental_gate_ack,
+                 use_sample_replay => use_sample_replay)
     port map (
       bus_clk => busclk, adc_clk => jesd204_core_clk, readout_clk => gbe_stream_clk,
       write_enable => profile_write, address => iobus.io_address(15 downto 0),
@@ -630,6 +635,7 @@ begin
       gate_busy => gate_busy, bus_settings => bus_profile, adc_settings => adc_profile,
       readout_height => read_height_quota, readout_area => read_area_quota,
       readout_submax => readout_submax, config_status => config_status,
+      replay_ready => replay_ready, stream_on => stream_enabled,
       trigger_inhibit => source_change
     );
 
@@ -834,10 +840,46 @@ begin
 
 
 
+  -- Inject upstream of both consumers. Trigger inputs and JESD stay live.
+  replay_gen : if use_sample_replay generate
+    signal stream_sync : std_logic_vector(1 downto 0) := "00";
+    signal locked : std_logic;
+    attribute ASYNC_REG : string;
+    attribute ASYNC_REG of stream_sync : signal is "TRUE";
+  begin
+    assert experimental_gate_ack and use_recycled_v2
+      report "Sample replay requires acknowledged readout and pipelined v2" severity failure;
+    process (busclk)
+    begin
+      if rising_edge(busclk) then
+        stream_sync <= stream_sync(0) & stream_enabled;
+      end if;
+    end process;
+    -- Pending covers the entire arm/disarm round trip, including the
+    -- interval where the ADC has committed but the bus has yet to see it.
+    locked <= config_status(3) or config_status(4) or bus_profile.buffer_csr(31)
+              or bus_profile.replay(6) or stream_sync(1);
+    sample_source : entity work.uem_replay_ram
+      port map (
+        bus_clk => busclk, adc_clk => jesd204_core_clk,
+        wr => profile_write, locked => locked, addr => iobus.io_address(15 downto 0),
+        data => iobus.io_write_data, status => replay_status, checksum => replay_crc,
+        ready_slots => replay_ready, gate_reset => gate_reset, gate_accept => gate_accept,
+        sample_valid => wr_data, mode => adc_profile.replay,
+        adc_in => adc_data_out(3), samples => selected_ch3
+      );
+  end generate;
+  bypass_gen : if not use_sample_replay generate
+    selected_ch3 <= adc_data_out(3);
+    replay_ready <= (others => '0');
+    replay_status <= x"f8f8f8f8";
+    replay_crc <= x"f8f8f8f8";
+  end generate;
+
   fifo_adc_data_in(0) <= adc_data_out(0)(31 downto 0) & adc_data_out(0)(63 downto 32) ;
   fifo_adc_data_in(1) <= adc_data_out(1)(31 downto 0) & adc_data_out(1)(63 downto 32) ;
   fifo_adc_data_in(2) <= adc_data_out(2)(31 downto 0) & adc_data_out(2)(63 downto 32);
-  fifo_adc_data_in(3) <= adc_data_out(3)(31 downto 0) & adc_data_out(3)(63 downto 32) ;      
+  fifo_adc_data_in(3) <= selected_ch3(31 downto 0) & selected_ch3(63 downto 32);
 
   -- Both raw modes take the same ADC-domain settings as the accepted gate.
   raw_config <= adc_profile.raw_mode(0) & adc_profile.raw_mode(2 downto 1) &
@@ -854,7 +896,7 @@ begin
         adc_reset => gate_reset, gate_accept => gate_accept, sample_valid => wr_data,
         -- These groups have the same lane order as peakfinding's data_org0 through data_org3.
         channel0 => adc_data_out(0), channel1 => adc_data_out(1),
-        channel2 => adc_data_out(2), channel3 => adc_data_out(3),
+        channel2 => adc_data_out(2), channel3 => selected_ch3,
         readout_reset => event_reset, request => evn_req1, ready => raw_ready,
         enabled => raw_enabled, height_quota => open, area_quota => open,
         valid => adc_buffer_stream_wr, done => adc_buffer_stream_done, data => adc_buffer_stream_data
@@ -1266,7 +1308,9 @@ begin
             when x"00a8" => latched_data <= x"55454d31"; -- UEM1 register layout
             when x"00ac" =>
               -- Keep the version tied to the detector actually elaborated.
-              if use_recycled_v2 then
+              if use_sample_replay then
+                latched_data <= x"001d000e"; -- v29.14 replay candidate
+              elsif use_recycled_v2 then
                 latched_data <= x"001d000c"; -- v29.12
               else
                 latched_data <= x"001d000b"; -- v29.11
@@ -1280,7 +1324,12 @@ begin
                 -- Bit 5: checked settings and coordinated stream drain.
                 -- Bit 6: coordinated reader reset and partial-packet cancellation.
                 -- Bit 7: simultaneous four-channel raw capture.
-                latched_data <= x"000000ff";
+                -- Bits 8 and 9: input-4 replay and 64-slot continuous addressing.
+                if use_sample_replay then
+                  latched_data <= x"000003ff";
+                else
+                  latched_data <= x"000000ff";
+                end if;
               else
                 latched_data <= (others => '0');
               end if;
@@ -1288,6 +1337,22 @@ begin
               latched_data <= x"0000" & bus_profile.prescale;
             when address_fmc228_trigger_delay =>
               latched_data <= bus_profile.gate_ticks;
+            when x"00c0" =>
+              if use_sample_replay then
+                latched_data <= (31 downto 7 => '0') & bus_profile.replay;
+              else
+                latched_data <= x"f8f8f8f8";
+              end if;
+            when x"00c4" => latched_data <= replay_status;
+            when x"00d0" => latched_data <= replay_crc;
+            when x"00d4" | x"00d8" =>
+              if not use_sample_replay then
+                latched_data <= x"f8f8f8f8";
+              elsif iobus.io_address(15 downto 0) = x"00d4" then
+                latched_data <= replay_ready(31 downto 0);
+              else
+                latched_data <= replay_ready(63 downto 32);
+              end if;
             when address_gate_status =>
               latched_data <= config_status;
             when address_fmc228_raw_adc =>

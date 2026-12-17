@@ -12,7 +12,9 @@ use hep337dev.gbe.all;
 
 entity link_tb is
   generic (phase_ps : natural := 500; raw4_test : boolean := false;
-           use_recycled_v2 : boolean := false);
+           use_recycled_v2 : boolean := false;
+           use_sample_replay : boolean := false;
+           replay_test : boolean := false);
 end entity;
 
 architecture test of link_tb is
@@ -89,7 +91,8 @@ begin
 
   fmc : entity hep337dev.fmc228_interface
     generic map (experimental_gate_ack => true, uem_build_id => 1234,
-                 use_recycled_v2 => use_recycled_v2)
+                 use_recycled_v2 => use_recycled_v2,
+                 use_sample_replay => use_sample_replay)
     port map (
       stream_requested => requested, stream_active_adc => active,
       u => open, trig_in => fmc0, trig_in_card1 => fmc1, trig_out => open,
@@ -121,7 +124,19 @@ begin
     end procedure;
   begin
     wait on gates;
-    if raw4_test then
+    report "GATE_START " & natural'image(gates) & " " & integer'image(now / 1 ps);
+    if replay_test then
+      -- Positive, changing live samples are distinct on all four inputs.
+      advance(7);
+      for tick in 0 to 127 loop
+        code := std_logic_vector(to_unsigned(136 + tick mod 8, 8));
+        rxn <= code(7 downto 4) & code(7 downto 4);
+        rx <= code(3 downto 0) & code(3 downto 0);
+        advance(1);
+      end loop;
+      rxn <= x"00";
+      rx <= x"00";
+    elsif raw4_test then
       advance(7);
       for tick in 0 to 127 loop
         code := std_logic_vector(to_unsigned(128 + tick, 8));
@@ -324,6 +339,111 @@ begin
       check(raw, x"52410000");
     end procedure;
 
+    procedure exercise_replay is
+      constant control : word := x"cf0000c0";
+      constant upload : word := x"cf0000c4";
+      constant crc : word := x"cf0000d0";
+      file image : text open read_mode is "upload.hex";
+      variable line_in : line;
+      variable reg, payload, expected_crc : word;
+    begin
+      setting(x"cf00003c", 16#fe#);
+      setting(x"cf00004c", 0);
+      setting(x"cf000050", 16#ff9c#);
+      setting(x"cf000054", 49);
+      setting(x"cf000058", 149);
+      setting(x"cf000048", 128);
+      setting(raw, 16#11#);
+      -- First four slots are valid. Check exact exhaustion, then one
+      -- extra quartet into uninitialized slot 4. No implicit wrapping.
+      setting(gate, 510);
+      setting(control, 64);
+      setting(control, 0);
+      setting(gate, 511);
+      poke(control, bits(64));
+      settled(bits(36));
+      check(control, zero);
+      poke(status, bits(4));
+      setting(gate, 126);
+
+      for test in 0 to 6 loop
+        if test < 4 then
+          setting(control, test+64);
+        elsif test = 4 then
+          setting(control, 0);
+          poke(upload, bits(63));
+          check(upload, x"520003f1");
+          check(x"cf0000d4", zero);
+          check(x"cf0000d8", zero);
+          poke(control, bits(127));
+          settled(bits(36));
+          check(control, zero);
+          poke(status, bits(4));
+          for i in 0 to 255 loop
+            readline(image, line_in);
+            hread(line_in, reg);
+            hread(line_in, payload);
+            poke(reg, payload);
+            loop
+              transfer(upload, zero, '0');
+              exit when value(1) = '0';
+            end loop;
+            assert value(3 downto 0) = "0001" and unsigned(value(20 downto 12)) = i+1
+              report "lost or rejected data half" severity failure;
+          end loop;
+          readline(image, line_in);
+          hread(line_in, expected_crc);
+          check(crc, expected_crc);
+          poke(crc, expected_crc);
+          check(upload, x"521003f0");
+          check(x"cf0000d4", bits(15));
+          check(x"cf0000d8", x"80000000");
+          setting(control, 127);
+        elsif test = 5 then
+          -- Run through the blank and into the PMT preset. Observe the
+          -- second half of the gate without resetting the peak timebase.
+          setting(control, 0);
+          setting(gate, 254);
+          setting(raw, 0);
+          setting(x"cf0000a0", 128);
+          setting(raw, 16#11#);
+          setting(control, 64);
+        else
+          setting(control, 0);
+          setting(gate, 126);
+          setting(raw, 0);
+          setting(x"cf0000a0", 0);
+          setting(raw, 16#11#);
+        end if;
+
+        if test = 0 then
+          poke(gate, bits(127));
+          settled(bits(36));
+          check(gate, bits(126));
+          poke(status, bits(4));
+          poke(upload, zero);
+          check(upload, x"5200000c");
+        end if;
+        start_stream;
+        if test = 0 then
+          -- An idle stream is still armed. Do not switch halfway through a run.
+          poke(control, zero);
+          settled(bits(34));
+          check(control, bits(64));
+          poke(status, bits(2));
+        end if;
+        self_trigger;
+        wait until ack = '1';
+        stop_stream;
+        drain;
+        counts(test+1, 0, test+1, test+1, test+1);
+      end loop;
+      check(control, zero);
+      report "PASS replay presets and guarded mode changes";
+      report "PASS host upload, CRC and RAW4";
+      report "PASS live bypass after disarm";
+    end procedure;
+
     procedure exercise_raw4 is
     begin
       setting(x"cf00003c", 16#fe#);
@@ -413,17 +533,31 @@ begin
     wait for 200 ns;
     started <= '1';
     check(x"cf0000a8", x"55454d31");
-    if use_recycled_v2 then
+    if use_sample_replay then
+      check(x"cf0000ac", x"001d000e");
+      check(x"cf0000c0", zero);
+      check(x"cf0000c4", x"52000000");
+      check(x"cf0000d4", x"0000000f");
+      check(x"cf0000d8", zero);
+    elsif use_recycled_v2 then
       check(x"cf0000ac", x"001d000c");
     else
       check(x"cf0000ac", x"001d000b");
     end if;
     check(x"cf0000b0", bits(1234));
     check(x"cf0000b4", bits(2));
-    check(x"cf0000b8", bits(255));
+    if use_sample_replay then
+      check(x"cf0000b8", bits(1023));
+    else
+      check(x"cf0000b8", bits(255));
+    end if;
     check(status, zero);
-    if raw4_test then
-      exercise_raw4;
+    if raw4_test or replay_test then
+      if replay_test then
+        exercise_replay;
+      else
+        exercise_raw4;
+      end if;
       report "FRAMES " & natural'image(frames) & " LOST 0 MIN_FREE " & natural'image(min_free) &
              " WAIT_CLOCKS " & natural'image(waits) & " TAIL_BYTES " & natural'image(tails);
       std.env.finish;

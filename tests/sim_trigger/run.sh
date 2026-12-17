@@ -20,9 +20,14 @@ done
 "$ghdl" -a --std=08 --work=hep337dev -frelaxed-rules \
   "$hdl/iobus.vhd" "$hdl/fmc228.vhd" "$hdl/adc_trigger.vhd" "$hdl/event_module.vhd" \
   "$hdl/uem_readout_control.vhd" "$hdl/uem_raw_readout.vhd" "$hdl/peakdata_stream.vhd" \
-  "$hdl/uem_stream_adc.vhd" "$hdl/uem_acquisition_settings.vhd" \
+  "$hdl/uem_stream_adc.vhd" "$hdl/uem_acquisition_settings.vhd" "$hdl/replay_presets.vhd" "$hdl/uem_replay_ram.vhd" \
   "$here/empty_peaks.vhd" "$hdl/fmc228_interface.vhd"
 "$ghdl" -a --std=08 -frelaxed-rules "$here/fmc_trigger_tb.vhd"
 for variant in -guse_ack=false -gbuild_id=0 -gbuild_id=1234 -gbuild_id=2147483647; do
   "$ghdl" -r --std=08 -frelaxed-rules fmc_trigger_tb "$variant" --assert-level=error
 done
+# Check both the pipelined v29.12 identity and the v29.14 replay identity.
+"$ghdl" -r --std=08 -frelaxed-rules fmc_trigger_tb -guse_recycled_v2=true -gminor=12 \
+  -gbuild_id=1797442437 --assert-level=error
+"$ghdl" -r --std=08 -frelaxed-rules fmc_trigger_tb -guse_recycled_v2=true -gminor=14 \
+  -guse_sample_replay=true -gfeatures=1023 -gbuild_id=1797535645 --assert-level=error

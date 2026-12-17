@@ -9,13 +9,13 @@ proc check_run {run step} {
     wait_on_run $run
     set status [get_property STATUS [get_runs $run]]
     # A routed run with negative slack still has a DCP to report and audit.
-    if {$step in {route_design write_bitstream} && $status eq "$step Complete, Failed Timing!"} { return }
+    if {$step eq "route_design" && $status eq "$step Complete, Failed Timing!"} { return }
     if {![string match "$step Complete!*" $status]} { error "$run ended with '$status'" }
 }
 
 proc build {python mode} {
     if {[version -short] ne "2025.2"} { error "this flow requires Vivado 2025.2" }
-    if {$mode ni {native retained}} { error "unknown JESD mode '$mode'" }
+    if {$mode ni {native retained gtx}} { error "unknown JESD mode '$mode'" }
     set out [pwd]
     set reports $out/reports
     set part xc7k420tffg1156-2
@@ -27,8 +27,9 @@ proc build {python mode} {
     set_property XPM_LIBRARIES XPM_MEMORY $project
     config_ip_cache -disable_cache
     set design [get_filesets sources_1]
-    # Preserve the three generics recorded by the crate-tested 2016.2 build.
-    set_property generic {experimental_gate_ack=true uem_build_id=1797442437 use_recycled_v2=true} $design
+    # Separate the v29.14 GTX image (6b24379d) from a legacy PHY comparison.
+    set id [expr {$mode eq "gtx" ? 1797535645 : 1797535646}]
+    set_property generic "experimental_gate_ack=true uem_build_id=$id use_recycled_v2=true use_sample_replay=true" $design
     set constraint_set [get_filesets constrs_1]
     set synth [get_runs synth_1]
     set impl [get_runs impl_1]
@@ -95,6 +96,13 @@ proc build {python mode} {
     set_property top $top $design
     expect $design TOP $top
     if {[lsort $ip_names] ne [lsort [get_property NAME [get_ips]]]} { error "direct IP inventory changed" }
+    if {$mode eq "gtx"} {
+        if {[lsort $ip_names] ne {fifo_generator_0 gig_ethernet_pcs_pma_0 microblaze_mcs_0 peakhigh_fifo sumarea_fifo}} {
+            error "unexpected non-GTX IP selection"
+        }
+        source $out/wizard.tcl
+        lappend ip_names uem_gtx_rx
+    }
     report_property -file $reports/project.rpt $project
     report_property -all -file $reports/synth-run.rpt $synth
     report_property -all -file $reports/impl-run.rpt $impl
@@ -104,7 +112,10 @@ proc build {python mode} {
     set managed {}
     foreach name $ip_names {
         set ip [get_ips $name]
-        if {$mode eq "retained" && $name eq "jesd204_phy_1"} {
+        if {$mode eq "gtx" && $name eq "uem_gtx_rx"} {
+            # wizard.tcl already verified the customization and generated it.
+            expect $ip IPDEF xilinx.com:ip:gtwizard:3.6
+        } elseif {$mode eq "retained" && $name eq "jesd204_phy_1"} {
             # Keep XCI and its scoped constraints together with its original OOC DCP.
             set xci [get_files -all [list [get_property IP_FILE $ip]]]
             set products [get_files -all -quiet -of_objects $xci]
@@ -151,6 +162,13 @@ proc build {python mode} {
     update_compile_order -fileset sources_1
     report_compile_order -sources -used_in synthesis -file $reports/source-order.rpt
     report_compile_order -constraints -used_in implementation -file $reports/constraint-order.rpt
+    if {$mode eq "gtx"} {
+        foreach f [get_files -all] {
+            if {[string match -nocase */ip/jesd* $f] || [string match -nocase *jesd204_phy_1.dcp $f]} {
+                error "Unexpected legacy JESD product: $f"
+            }
+        }
+    }
     launch_runs synth_1 -jobs 1
     check_run synth_1 synth_design
     implement $out $reports $top $mode
@@ -166,9 +184,7 @@ proc implement {out reports top mode} {
     launch_runs impl_1 -to_step route_design -jobs 1
     check_run impl_1 route_design
     open_run impl_1
-    set trim [file exists $out/prune-unused-amc-tx.tcl]
-    if {$trim} { source $out/prune-unused-amc-tx.tcl }
-    if {$trim && [llength [get_timing_paths -quiet -delay_type max -max_paths 1 -slack_lesser_than 0]]} {
+    if {[llength [get_timing_paths -quiet -delay_type max -max_paths 1 -slack_lesser_than 0]]} {
         report_timing_summary -file $reports/before-post-route-opt.rpt
         phys_opt_design -directive Explore
     }
@@ -182,6 +198,18 @@ proc implement {out reports top mode} {
     report_drc -file $reports/drc.rpt
     report_methodology -file $reports/methodology.rpt
     report_io -file $reports/io.rpt
+    if {$mode eq "gtx"} {
+        source $out/check_receivers.tcl
+        check_receivers
+        check_timing $reports/timing.rpt
+        set fp [open $reports/cdc.rpt]
+        while {[gets $fp row] >= 0} {
+            if {[regexp {CDC-[0-9]+ +Critical .*([/]jesd204_phy_imp/|[/]cgs_control/)} $row]} {
+                error "Critical receiver crossing: $row"
+            }
+        }
+        close $fp
+    }
     write_mem_info $reports/monitor.mmi
     set channels [get_cells -hier -filter {REF_NAME == GTXE2_CHANNEL}]
     set fp [open $reports/gt-channels.txt w]
@@ -194,16 +222,10 @@ proc implement {out reports top mode} {
     if {[llength [get_drc_violations -quiet -filter {SEVERITY == "Error" || SEVERITY == "Critical Warning"}]]} {
         error "review routed DRC violations in reports/drc.rpt"
     }
-    if {$trim} {
-        # Keep the trimmed routed design in memory through the bitstream DRC.
-        write_checkpoint $out/${top}_routed.dcp
-        write_bitstream $out/$top.bit
-        close_design
-    } else {
-        close_design
-        launch_runs impl_1 -to_step write_bitstream -jobs 1
-        check_run impl_1 write_bitstream
-    }
+    # Write the same in-memory design that passed the checks above.
+    write_checkpoint $out/${top}_routed.dcp
+    write_bitstream $out/$top.bit
+    close_design
     set fp [open $reports/bitstream-complete w]
     puts $fp "Vivado [version -short], JESD $mode"
     close $fp

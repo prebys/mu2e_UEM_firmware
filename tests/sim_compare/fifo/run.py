@@ -3,11 +3,10 @@
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import re
 import subprocess
 import sys
-
+from pathlib import Path
 
 CORES = ("fifo_generator_0", "peakhigh_fifo", "sumarea_fifo")
 RATIOS = (2, 2, 1)
@@ -31,6 +30,24 @@ def run(out, log, command):
         stream.write("argv = " + json.dumps(command) + "\n")
         stream.flush()
         subprocess.run(command, cwd=out, stdout=stream, stderr=subprocess.STDOUT, check=True)
+
+
+def recovery_cycles(log):
+    """Require cold, occupied and rapid-rearm results at every RD phase."""
+    rows = {}
+    for line in log.splitlines():
+        if not line.startswith("FIFO_RECOVERY_PASS"):
+            continue
+        match = re.fullmatch(r"FIFO_RECOVERY_PASS phase_ps=(\d+) cold=(\d+) occupied=(\d+) rearmed=(\d+)", line)
+        if not match:
+            raise ValueError(f"malformed FIFO recovery result: {line}")
+        phase, *cycles = map(int, match.groups())
+        if phase in rows or not all(1 <= value <= 60 for value in cycles):
+            raise ValueError(f"invalid or duplicate FIFO recovery result: {line}")
+        rows[phase] = dict(zip(("cold", "occupied", "rearmed"), cycles))
+    if set(rows) != set(range(500, 8000, 1000)):
+        raise ValueError(f"incomplete FIFO recovery phase sweep: {sorted(rows)} ps")
+    return rows
 
 
 def main():
@@ -59,10 +76,10 @@ def main():
             verilog = directory / "sim" / (core + ".v")
         vhdl = verilog.with_suffix(".vhdl" if args.model == "synthesized" else ".vhd")
         wrapper = verilog if verilog.is_file() else vhdl
-        models[core] = dict(model_file=str(wrapper), model_sha256=sha256(wrapper),
-                            xci_sha256=sha256(directory / (core + ".xci")))
+        models[core] = {"model_file": str(wrapper), "model_sha256": sha256(wrapper),
+                        "xci_sha256": sha256(directory / (core + ".xci"))}
         if args.model == "behavioral":
-            match = re.search(r"\bfifo_generator_v\d+_\d+(?:_\d+)?\b", wrapper.read_text(), re.I)
+            match = re.search(r"\bfifo_generator_v\d+_\d+(?:_\d+)?\b", wrapper.read_text(), re.IGNORECASE)
             if not match:
                 raise ValueError(f"cannot identify FIFO library in {wrapper}")
             models[core]["library"] = match.group().lower()
@@ -111,8 +128,9 @@ def main():
                                        trace_file_sha256=hashlib.sha256(raw).hexdigest())
     if set(results) != set(CORES) or "FIFO_SUITE_PASS" not in log.splitlines():
         raise ValueError(f"FIFO scoreboard did not complete; inspect {out / 'simulation.log'}")
-    report = dict(model=args.model, version=(out / "version.log").read_text().splitlines()[1], inputs=models,
-                  bench_sha256=sha256(bench), results=results)
+    report = {"model": args.model, "version": (out / "version.log").read_text().splitlines()[1], "inputs": models,
+              "bench_sha256": sha256(bench), "results": results,
+              "recovery_wr_cycles_by_phase_ps": recovery_cycles(log)}
     (out / "results.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     print(json.dumps(results, indent=2, sort_keys=True))
 
