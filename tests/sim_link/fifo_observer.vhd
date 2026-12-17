@@ -11,7 +11,7 @@ begin
   process(rst, wr_clk, rd_clk, wr_en, rd_en)
     variable nw, nr : natural := 0;
     variable wrote, read_out : boolean := false;
-    variable last_wr, last_rd : time := 0 ns;
+    variable last_wr, last_rd, read_start : time := 0 ns;
     procedure log(event : string) is
     begin
       report "FIFO_PIN " & rst'path_name & " " & integer'image(now / 1 ps) & " " & event;
@@ -31,6 +31,13 @@ begin
     if wr_en = '1' and not wrote then
       log("write");
       wrote := true;
+    end if;
+    -- A delta-only pulse at the end of an area quota can look like an
+    -- early first read of the next bank. Fail the trace if that happens.
+    if rising_edge(rd_en) then
+      read_start := now;
+    elsif falling_edge(rd_en) and rst = '0' then
+      assert now > read_start report "zero-duration FIFO read enable" severity failure;
     end if;
     if rd_en = '1' and not read_out then
       log("read");
