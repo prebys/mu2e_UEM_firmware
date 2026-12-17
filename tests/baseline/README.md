@@ -1,9 +1,9 @@
 # UEM firmware regression suite
 
-Run the suite in a checkout containing the tests. To use the same runner and fixtures with another checkout, pass `--source /absolute/path/to/checkout`.
+These HDL benches target the pre-migration design. Point `--source` at a clean reference checkout such as `f7e105d`. For the current RTL, use the [candidate regression](../../migration/vivado-2025.2/README.md#candidate-regression).
 
 ```sh
-python3 tests/baseline/run.py --mutation
+python3 tests/baseline/run.py --source /absolute/path/to/reference --mutation
 ```
 
 The runner prints the new results directory, per-check status and wall times. It writes `results.json` and individual logs. Use `--output` to name a new directory. Checks exercise the target's working files. For a release comparison, use clean commits and retain both result directories. FPGA and SDK builds run in disposable project copies inside the results.
@@ -12,10 +12,10 @@ Use Python 3.10+, Git, Bash, make and GHDL with VHDL-2008 support. Set `GHDL` to
 
 ```sh
 GHDL="$HOME/.cache/uem-regression/ghdl-5.0.1/usr/bin/ghdl" \
-  "$HOME/.venvs/mu2e-ana28-cpu/bin/python" tests/baseline/run.py --mutation
+  "$HOME/.venvs/mu2e-ana28-cpu/bin/python" tests/baseline/run.py --source /absolute/path/to/reference --mutation
 ```
 
-The local project branch `tests/uem-regression` holds the suite independently of migration work. To import it into another branch, cherry-pick the test commit. To run it from another worktree without importing files, invoke this runner by absolute path and pass that worktree to `--source`.
+To check just the current decoder against the saved March capture, run `PYTHONPATH=. python3 tests/baseline/framing/check.py capture` from the repository root. Expect 240 heights and 240 areas, followed by the multi-subevent and recovery check.
 
 ## Reading results
 

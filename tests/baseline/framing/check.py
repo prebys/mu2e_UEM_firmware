@@ -23,7 +23,10 @@ def decode(data):
 def area_wire_fields(area):
     if hasattr(area, "full_integral_raw"):
         full, partial = area.full_integral_raw, area.partial_integral_raw
-        assert (area.area_total, area.area_begin_to_max) == (full, partial), "peak-area aliases disagree with wire semantics"
+        # Older exports used unsigned aliases. Compare the same 32 wire bits
+        # when the decoder exposes signed integrals instead.
+        aliases = (area.area_total & 0xffffffff, area.area_begin_to_max & 0xffffffff)
+        assert aliases == (full, partial), "peak-area aliases disagree with wire semantics"
     else:
         # The original decoder assigned word 2 to area_begin_to_max and word 3 to area_total.
         full, partial = area.area_begin_to_max, area.area_total

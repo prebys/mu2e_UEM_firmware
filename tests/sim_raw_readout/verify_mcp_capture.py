@@ -34,15 +34,21 @@ def verify(vault):
         manifest = directory.parent / "run.json"
         receipt = {"mode": "live", "phase": "closed", "capture": "raw-bench", "output_path": str(capture)}
         manifest.write_text(json.dumps(receipt))
-        header = b"# Raw ADC Enabled: 1\n"
-        capture.write_bytes(header + timestamp + framed + off)
+        header = (b"# Raw ADC Enabled: 1\n# Raw ADC Channel: 3\n# Raw ADC First Tick: 37\n"
+                  + f"# Raw ADC Groups: {len(payload) // 8}\n".encode())
+        capture.write_bytes(header + timestamp + framed + acquisition(subevent(0, 12, raw)))
         report = verify_capture(None, None, io.StringIO(), path=str(capture))
         assert report["quality"] == "clean", report
         assert report["run_metadata"]["capture"] == "raw-bench", report
-        assert report["headers"] == ["# Raw ADC Enabled: 1"], report
+        assert report["headers"] == header.decode().splitlines(), report
         assert report["frames"] == report["decoded_acquisitions"] == 2 and report["subevents"] == 3, report
-        assert report["channel_counts"]["4"]["raw_samples"] == len(payload) // 2, report
+        assert report["channel_counts"]["4"]["raw_samples"] == 2 * (len(payload) // 2), report
         assert report["channel_counts"]["1"] == {"raw_samples": 0, "peak_heights": 3, "peak_areas": 3}, report
+
+        capture.write_bytes(header + timestamp + framed + off)
+        missing = verify_capture(None, None, io.StringIO(), path=str(capture))
+        assert missing["quality"] == "warning" and missing["decoded_acquisitions"] == 2, missing
+        assert "Expected one RAW1 window in subevent zero" in missing["warnings"], missing
 
         broken = acquisition(subevent(0, 13, raw[:-4] + bytes(4)))
         capture.write_bytes(header + broken + off)
