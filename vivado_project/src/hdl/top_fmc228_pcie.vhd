@@ -76,20 +76,28 @@ entity top_fmc228_pcie is
 
     clk156_25mhz2_p : in std_logic;
     clk156_25mhz2_n : in std_logic;
-    amc_tx4_p : out std_logic;
-    amc_tx4_n : out std_logic;
+
+    -- AMC502 backplane lanes 4-7 could carry PCIe x4 or XAUI (10 GbE).
+    -- UEM uses lane 0 for Ethernet and separate FMC pins for the ADCs.
+    -- With no GTX driving these outputs, Vivado 2025.2 kept unconstrained
+    -- buffers that blocked bitstream generation. To restore the pairs,
+    -- check the backplane routing, connect the protocol's GTX transmitters
+    -- and verify the pin and reference clock constraints.
+    -- amc_tx4_p : out std_logic;
+    -- amc_tx4_n : out std_logic;
+    -- amc_tx5_p : out std_logic;
+    -- amc_tx5_n : out std_logic;
+    -- amc_tx6_p : out std_logic;
+    -- amc_tx6_n : out std_logic;
+    -- amc_tx7_p : out std_logic;
+    -- amc_tx7_n : out std_logic;
+
     amc_rx4_p : in std_logic;
     amc_rx4_n : in std_logic;
-    amc_tx5_p : out std_logic;
-    amc_tx5_n : out std_logic;
     amc_rx5_p : in std_logic;
     amc_rx5_n : in std_logic;
-    amc_tx6_p : out std_logic;
-    amc_tx6_n : out std_logic;
     amc_rx6_p : in std_logic;
     amc_rx6_n : in std_logic;
-    amc_tx7_p : out std_logic;
-    amc_tx7_n : out std_logic;
     amc_rx7_p : in std_logic;
     amc_rx7_n : in std_logic;
 
