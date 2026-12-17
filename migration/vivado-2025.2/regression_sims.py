@@ -53,11 +53,13 @@ def _run(output, name, argv, markers, timeout=3600):
     return "PASS", f"{time.monotonic() - start:.1f}s, see {log.name}"
 
 
-def run_offline(output: Path, full=True):
+def run_offline(output: Path, full=True, overlap_ns=24):
     output = output.resolve()
     phases = [] if full else ["--phase-ps", "500", "--phase-ps", "4500"]
     py = sys.executable
     jobs = {
+        "overlap": ([py, TESTS / "sim_recycled/overlap.py", output / "overlap",
+                     "--minimum-ns", str(overlap_ns)], {"PASS overlap ": 16}),
         "link": ([py, TESTS / "sim_link/run.py", "--pipelined-v2", "--observe-fifo",
                   *phases, output / "link"],
                  {"PASS IO bus, external and FE triggers": 1, "GMII phase ": 16 if full else 4}),

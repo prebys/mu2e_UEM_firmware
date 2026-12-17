@@ -44,7 +44,7 @@ def source():
     return f"{len(rows)} source files match frozen inputs.tsv"
 
 
-def inputs(out, staged):
+def inputs(out, staged, *, archived=False):
     manifest = (out / "inputs.tsv").read_text()
     if manifest != (staged / "inputs.tsv").read_text():
         raise ValueError("delivered and staged manifests differ")
@@ -56,7 +56,22 @@ def inputs(out, staged):
     if ((hook.exists() or "post-route disabled TX trimming script" in receipt)
             and f"post-route disabled TX trimming script {build.digest(hook)}\n" not in receipt):
         raise ValueError("TX trim hook differs from build receipt")
-    for original, row in zip(build.rows(), rows, strict=True):
+    expected = list(build.rows())
+    if archived:
+        # Historical receipts predate e.g. detector comments. Verify against
+        # the exact manifest committed for that build, never a digest supplied
+        # by the archive itself. Still require the same input roles and paths.
+        revisions = re.findall(r"^checkout ([0-9a-f]{40})$", receipt, re.MULTILINE)
+        if len(revisions) != 1:
+            raise ValueError("expected one archived checkout")
+        path = (build.HERE / "inputs.tsv").relative_to(build.ROOT)
+        pinned = subprocess.check_output(["git", "show", f"{revisions[0]}:{path.as_posix()}"],
+                                         cwd=build.ROOT, text=True)
+        previous = [line.split("\t") for line in pinned.splitlines()]
+        if [r[:3] for r in previous] != [r[:3] for r in expected]:
+            raise ValueError("different archived source selection")
+        expected = previous
+    for original, row in zip(expected, rows, strict=True):
         role, _, name, sha = row
         if row[:3] != original[:3]:
             raise ValueError(f"unexpected candidate input {name}")
@@ -170,7 +185,11 @@ def run(mode, output, *, quick=False, directory=None, compile_candidate=None):
         check("source", source)
         check("fifo_configuration", fifo.configuration)
         check("fifo_controls", fifo.controls, output)
-        check("offline", sims.run_offline, output, full=not quick)
+        check("offline", sims.run_offline, output, full=not quick, overlap_ns=fifo.RECOMMENDED // 1000)
+        if checks.get("overlap", {}).get("status") == "PASS":
+            check("overlap_timing", fifo.overlap, output)
+        else:
+            add("overlap_timing", "UNAVAILABLE", "no complete early-peak sweep")
         if checks.get("link", {}).get("status") == "PASS":
             check("fifo_pins", fifo.summarize, output, full=not quick)
         else:
@@ -199,7 +218,7 @@ def run(mode, output, *, quick=False, directory=None, compile_candidate=None):
     if directory:
         out = directory / "delivered/inputs" if (directory / "delivered/inputs").is_dir() else directory
         if mode == "reports":
-            check("staged", inputs, out, directory / "inputs" if out != directory else out)
+            check("staged", inputs, out, directory / "inputs" if out != directory else out, archived=True)
         check("build_identity", record_build, directory, evidence)
         check("bitstream", image, out, evidence)
         check("reports", reports.check_reports, directory, reapply=mode == "candidate")

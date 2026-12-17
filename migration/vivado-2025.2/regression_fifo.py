@@ -1,6 +1,7 @@
 """Check PG057 v13.2 pp.127–131 against observed FIFO pins, in picoseconds."""
 import csv
 import os
+import re
 import shutil
 import subprocess
 
@@ -195,3 +196,83 @@ def summarize(out, full):
     blocked = sum(r["blocked"] for r in rows)
     results["fifo_full"] = ("FAIL" if blocked else "PASS", f"{blocked} resets followed by writes while model FULL")
     return results
+
+
+# Detector timing is measured at the producer, before FULL can mask a hit.
+# The two lists give height_valid and area_valid offsets in ADC clocks from
+# the first quartet. Guard these independently of the FIFO pin timing.
+BOUNDARY = {
+    "early-48": ([], []),  # opening at sample 56 cannot include sample 48
+    "early-49": ([22], [28]),
+    "early-50": ([22], [28]),
+    "early-51": ([22], [28]),
+    "early-52": ([23], [28]),
+    "both-banks": ([22, 33], [33, 37]),
+    "quiet-rearm": ([], []),
+}
+ADC = 4000
+
+
+def overlap_trace(log, minimum):
+    events = re.findall(r"\b(GATE_START|HEIGHT_VALID|AREA_VALID) (\d+) (\d+)", log.read_text())
+    rows = pulses(log, control=True)
+    if len(rows) != 3 * len(BOUNDARY):
+        raise ValueError(f"{log.name}: incomplete FIFO reset coverage")
+    for gate, (case, (heights, areas)) in enumerate(BOUNDARY.items(), 1):
+        group = [r for r in rows if r["gate"] == gate]
+        label = f"{log.name} {case}"
+        if len(group) != 3:
+            raise ValueError(f"{label}: expected one reset per FIFO")
+        start = group[0]["start"]
+        expected = {"GATE_START": [0], "HEIGHT_VALID": heights, "AREA_VALID": areas}
+        for event, ticks in expected.items():
+            observed = [int(t) - start for name, n, t in events if name == event and int(n) == gate]
+            if observed != [tick * ADC for tick in ticks]:
+                raise ValueError(f"{label}: {event} at {observed} ps, expected ticks {ticks}")
+        # Area serialization takes one additional cycle to present the first
+        # beat. A second independent area must exercise the alternate bank.
+        writes = {"peakhighfifo_imp": heights[:1],
+                  "banks(0)": [t + 1 for t in areas[:1]],
+                  "banks(1)": [t + 1 for t in areas[1:]]}
+        for part, ticks in writes.items():
+            pins = [r for r in group if part in r["pin"]]
+            if len(pins) != 1:
+                raise ValueError(f"{label}: expected exactly one {part}")
+            row = pins[0]
+            row.update(run=log.stem, case=case)
+            if row["start"] != start or row["width"] != group[0]["width"] or row["width"] < minimum:
+                raise ValueError(f"{label}: wrong reset at {part}")
+            write = None if row["write"] is None else row["write"] + row["width"]
+            if write != (ticks[0] * ADC if ticks else None) or row["blocked"]:
+                raise ValueError(f"{label}: {part} unexpected or blocked first write at {write} ps")
+    return rows
+
+
+def overlap(out):
+    directory = out / "overlap"
+    if (directory / "cases.txt").read_text().splitlines() != list(BOUNDARY):
+        raise ValueError("wrong overlap cases or order")
+    native, trial = [], []
+    for phase in range(500, 8000, 1000):
+        actual = overlap_trace(directory / f"{phase}-0.log", 0)
+        extended = overlap_trace(directory / f"{phase}-{RECOMMENDED // 1000}.log", RECOMMENDED)
+        for a, b in zip(actual, extended, strict=True):
+            if (a["gate"], a["pin"], a["start"], max(a["width"], RECOMMENDED)) != (
+                    b["gate"], b["pin"], b["start"], b["width"]):
+                raise ValueError(f"overlap changed gate timing or reset at {a['run']} gate {a['gate']}")
+        native.extend(actual)
+        trial.extend(extended)
+    save_rows(out / "overlap-pins.tsv", native + trial)
+    first = min(r["write"] for r in trial if r["write"] is not None)
+    # This preserves measured headroom, not a vendor timing specification.
+    floor = 22 * ADC - RECOMMENDED
+    return {
+        "overlap_timing": ("PASS" if first >= floor else "FAIL",
+                           ("8 phases, first height 88 ns, area 112 ns, area write 116 ns. "
+                           f"Trial reset >=24 ns, modeled FULL 20 ns, {first/1000:g} ns to first enable "
+                           f"after release (floor {floor/1000:g} ns)")),
+        # Score only real RTL enables against the existing access policy.
+        # The reader's request time here is synthetic. FMC read timing is
+        # checked separately by sim_link and sim_recovery.
+        "overlap_write": access_summary(native, "write"),
+    }

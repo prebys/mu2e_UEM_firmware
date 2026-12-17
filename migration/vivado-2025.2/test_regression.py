@@ -79,6 +79,49 @@ class RegressionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "wrong Vivado"):
             reg.record_build(self.out, {"mode": "reports"})
 
+    def test_archive_requires_its_own_committed_manifest(self):
+        # Simulate a previously pinned detector. Only its own archived receipt
+        # may verify it. Editing the delivered pins or bytes must still fail.
+        manifest = self.out / "inputs.tsv"
+        before = manifest.read_text()
+        src = self.out / "src/hdl/recycled_peak.vhd"
+        current = build.digest(src)
+        src.write_bytes(b"-- earlier detector")
+        earlier = before.replace(current, build.digest(src))
+        manifest.write_text(earlier)
+        with self.assertRaisesRegex(ValueError, "unrecorded"):
+            reg.inputs(self.out, self.out)
+        with patch.object(reg.subprocess, "check_output", return_value=earlier):
+            reg.inputs(self.out, self.out, archived=True)
+            src.write_bytes(b"-- tamper")
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                reg.inputs(self.out, self.out, archived=True)
+        with patch.object(reg.subprocess, "check_output", return_value=before), \
+                self.assertRaisesRegex(ValueError, "unrecorded"):
+            reg.inputs(self.out, self.out, archived=True)
+
+    def test_overlap_detects_erosion_before_full_mask(self):
+        # A correct write alone must not hide an early producer pulse.
+        log = self.out / "trial.log"
+        events = ["GATE_START 1 1000", "HEIGHT_VALID 1 89000", "AREA_VALID 1 113000"]
+        for part, when in (("peakhighfifo_imp", 89000), ("banks(0)", 117000), ("banks(1)", None)):
+            events += [f"FIFO_PIN {part} 1000 assert", f"FIFO_PIN {part} 25000 release 6 3"]
+            if when:
+                events.append(f"FIFO_PIN {part} {when} write")
+        good = "\n".join(events)
+        with patch.object(fifo, "BOUNDARY", {"early-49": ([22], [28])}):
+            log.write_text(good)
+            self.assertEqual(len(fifo.overlap_trace(log, 24000)), 3)
+            for old, new, why in (("HEIGHT_VALID 1 89000", "HEIGHT_VALID 1 85000", "HEIGHT_VALID"),
+                                  ("AREA_VALID 1 113000", "AREA_VALID 1 109000", "AREA_VALID"),
+                                  ("GATE_START 1 1000", "GATE_START 1 5000", "GATE_START"),
+                                  ("25000 release", "21000 release", "wrong reset"),
+                                  ("FIFO_PIN peakhighfifo_imp 89000 write", "", "first write"),
+                                  ("banks(1)", "banks(0)", "expected exactly")):
+                log.write_text(good.replace(old, new))
+                with self.assertRaisesRegex(ValueError, why):
+                    fifo.overlap_trace(log, 24000)
+
     def test_fifo_boundaries(self):
         good = {"width": 8000, "wr_edges": 2, "rd_edges": 1, "gap": 48000, "blocked": False, "write": 240000, "read": 240000}
         self.assertEqual(fifo.violations(good), [])

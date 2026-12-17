@@ -37,8 +37,19 @@ class SimulationTests(unittest.TestCase):
             self.assertEqual(checks["candidate"][0], "PASS")
             self.assertEqual(checks["udp"][0], "SKIP")
             self.assertEqual(checks["link"][0], "UNAVAILABLE")
+            self.assertEqual(checks["overlap"][0], "UNAVAILABLE")
         vendor = sims.run_vendor(self.out, self.out, None)
         self.assertEqual([s for s, _ in vendor.values()], ["UNAVAILABLE", "UNAVAILABLE"])
+
+    def test_overlap_required_even_in_quick_mode(self):
+        for full in (False, True):
+            with patch("shutil.which", return_value="ghdl"), \
+                    patch.object(sims, "_run", return_value=("PASS", "")) as run:
+                checks = sims.run_offline(self.out, full=full)
+                self.assertEqual(checks["overlap"][0], "PASS")
+                calls = [c for c in run.call_args_list if c.args[1] == "overlap"]
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0].args[3], {"PASS overlap ": 16})
 
     def test_xsim_results_must_match_candidate_ip(self):
         inputs = {}

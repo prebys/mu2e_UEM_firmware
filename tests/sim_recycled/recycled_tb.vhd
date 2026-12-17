@@ -4,7 +4,9 @@ use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 use std.textio.all;
 
-entity recycled_tb is end entity;
+entity recycled_tb is
+  generic (phase_ps : natural := 4000);
+end entity;
 architecture test of recycled_tb is
   signal adc_clk, read_clk, gate, request, clear : std_logic := '0';
   signal reset : std_logic := '1';
@@ -13,7 +15,14 @@ architecture test of recycled_tb is
   signal threshold, height_quota, area_quota, data : std_logic_vector(31 downto 0);
 begin
   adc_clk <= not adc_clk after 2 ns;
-  read_clk <= not read_clk after 4 ns;
+  process
+  begin
+    wait for phase_ps * 1 ps;
+    loop
+      read_clk <= '1'; wait for 4 ns;
+      read_clk <= '0'; wait for 4 ns;
+    end loop;
+  end process;
   dut : entity work.peakfinding
     generic map (use_recycled_v2 => true)
     port map (

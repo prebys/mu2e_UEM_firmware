@@ -90,6 +90,11 @@ begin
   begin
     if rising_edge(clk) then
       was_valid <= inwr;
+      -- Gate tick 0 captures the first four samples AND starts the FIFO
+      -- reset. Never stretch restart or delay inwr to extend fifo_reset:
+      -- that would discard samples or shift gate-relative timestamps.
+      -- v29.12 still pulses for one ADC tick (4 ns). The overlap bench
+      -- also exercises a 6-tick (24 ns) FIFO-only pulse in simulation.
       fifo_reset <= clear_fifo or (inwr and not was_valid);
       if inwr='1' and was_valid='0' then
         threshold_q <= to_integer(signed(threshold));
@@ -235,6 +240,10 @@ begin
       for k in 0 to 3 loop
         if accept(k)='1' and restart='0' then
           hit<='1';
+          -- No retry if FULL masks this hit. Before shortening warm-up or
+          -- the pipeline, check tests/sim_recycled/overlap.py. The first
+          -- boundary height is at tick 22 (88 ns), only 64 ns after a
+          -- 24 ns reset. This margin alone does not prove FIFO readiness.
           height_valid<='1';
           height_word<="01" & std_logic_vector(to_unsigned(k,2)) &
             std_logic_vector(raw_tick(27 downto 0)) & x"000" &
@@ -282,6 +291,8 @@ begin
         active<='1';
       else
         if active='1' then
+          -- The clipped boundary area appears at tick 28. The serializer
+          -- needs its bank out of reset before the first push at tick 29.
           area_valid<='1';
           area_frame<=x"1111" & std_logic_vector(to_signed(lowest,16)) &
             std_logic_vector(running) & std_logic_vector(partial) &

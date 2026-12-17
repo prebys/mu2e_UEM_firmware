@@ -202,6 +202,33 @@ def compile_design(ghdl, out, flags, netlist):
                     HERE / "recycled_tb.vhd"], cwd=out, check=True)
 
 
+def write_cases(out, cases):
+    expected = []
+    with (out / "gates.txt").open("w") as f:
+        for name, x, (heights, areas), level, abort in cases:
+            assert len(x) % 4 == 0
+            quota = max(len(heights)//2, len(areas)//6) + 2
+            print(len(x)//4, level, quota, int(abort), file=f)
+            for i in range(0, len(x), 4):
+                a, b, c, d = x[i:i+4]
+                print(struct.pack(">4h", b, a, d, c).hex(), file=f)
+            words = [0xaaaaaaaa, 0xcccccccc, *heights, 0xcececece,
+                     0xdddddddd, *areas, 0xdededede, 0xbbbbbbbb]
+            expected.append("".join(f"{word:08X}" for word in words))
+    (out / "cases.txt").write_text("".join(row[0] + "\n" for row in cases))
+    (out / "expected.hex").write_text("\n".join(expected) + "\n")
+    return expected
+
+
+def verify(out, cases, expected):
+    actual = (out / "readout.hex").read_text().splitlines()
+    assert len(actual) == len(expected)
+    for (name, *_), got, want in zip(cases, actual, expected):
+        if got != want:
+            word = next(i for i in range(0, max(len(got), len(want)), 8) if got[i:i+8] != want[i:i+8])
+            raise AssertionError(f"{name} word {word//8}: got {got[word:word+48]}, expected {want[word:word+48]}")
+
+
 def main():
     if not __debug__:
         raise RuntimeError("Run with assertions enabled")
@@ -221,32 +248,14 @@ def main():
     cases = [case for rows in suites.values() for case in rows]
     out = Path(tempfile.mkdtemp(prefix="uem-recycled-rtl."))
     print("Output in", out, flush=True)
-    expected = []
-    with (out / "gates.txt").open("w") as f:
-        for name, x, (heights, areas), level, abort in cases:
-            assert len(x) % 4 == 0
-            quota = max(len(heights)//2, len(areas)//6) + 2
-            print(len(x)//4, level, quota, int(abort), file=f)
-            for i in range(0, len(x), 4):
-                a, b, c, d = x[i:i+4]
-                print(struct.pack(">4h", b, a, d, c).hex(), file=f)
-            words = [0xaaaaaaaa, 0xcccccccc, *heights, 0xcececece,
-                     0xdddddddd, *areas, 0xdededede, 0xbbbbbbbb]
-            expected.append("".join(f"{word:08X}" for word in words))
-    (out / "cases.txt").write_text("".join(row[0] + "\n" for row in cases))
-    (out / "expected.hex").write_text("\n".join(expected) + "\n")
+    expected = write_cases(out, cases)
     ghdl = os.environ.get("GHDL", "ghdl")
     flags = ["--std=08", "-frelaxed-rules"]
     compile_design(ghdl, out, flags, args.netlist)
     with (out / "sim.log").open("w") as log:
         subprocess.run([ghdl, "-r", *flags, "recycled_tb", "--assert-level=error",
                         "--ieee-asserts=disable-at-0"], cwd=out, stdout=log, check=True)
-    actual = (out / "readout.hex").read_text().splitlines()
-    assert len(actual) == len(expected)
-    for (name, *_), got, want in zip(cases, actual, expected):
-        if got != want:
-            word = next(i for i in range(0, max(len(got), len(want)), 8) if got[i:i+8] != want[i:i+8])
-            raise AssertionError(f"{name} word {word//8}: got {got[word:word+48]}, expected {want[word:word+48]}")
+    verify(out, cases, expected)
     for group, rows in suites.items():
         print(f"PASS {group} {len(rows)} gates, {sum(len(r[2][0])//2 for r in rows)} heights, "
               f"{sum(len(r[2][1])//6 for r in rows)} areas")
