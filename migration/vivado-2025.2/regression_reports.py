@@ -39,7 +39,16 @@ def synthesis(reports):
         "b0201064e348c72274c450312837409b459dc969c0c1ce44ed59ff8f53bf4646",
         "a50e9549729716844f9f180e43d3d9240605779eef9b9c20bd8eef5f8a386621",  # timing comments
     }
-    build_id = "1797442437" if detector in original else "1797533579"
+    reset_only = "7fd1a98713d1da65bce9097be6099e285ae84a57b1567739a75a0fd3ff5c1a24"
+    buffered = "9340dabf82db282d77a9f056ec6815dbe9ed9754a344d53ca79e70181e115318"
+    if detector in original:
+        build_id = "1797442437"
+    elif detector == reset_only:
+        build_id = "1797533579"
+    elif detector == buffered:
+        build_id = "1797534747"
+    else:
+        raise ValueError("unrecognized detector, review diagnostic build ID")
     expected = {"experimental_gate_ack": "1", "use_recycled_v2": "1", "uem_build_id": build_id}
     for key, value in expected.items():
         actual = set(re.findall(rf"Parameter {key} bound to: (\S+)", log))

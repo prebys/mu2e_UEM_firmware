@@ -272,11 +272,10 @@ begin
       for k in 0 to 3 loop
         if accept(k)='1' and restart='0' then
           hit<='1';
-          -- No retry if FULL masks this hit. Before shortening warm-up or
-          -- the pipeline, check tests/sim_recycled/overlap.py. The first
-          -- boundary height is at tick 22 (88 ns), only 64 ns after a
-          -- normal 24 ns reset. A deferred recovery reset leaves less.
-          -- This margin alone does not prove FIFO readiness.
+          -- First height at tick 22, even with deferred reset ending as
+          -- late as tick 17. peakfinding queues this pulse during recovery.
+          -- Do not move it into reset or shorten the warm-up without
+          -- rerunning tests/sim_recycled/overlap.py on all four lanes.
           height_valid<='1';
           height_word<="01" & std_logic_vector(to_unsigned(k,2)) &
             std_logic_vector(raw_tick(27 downto 0)) & x"000" &
@@ -325,7 +324,8 @@ begin
       else
         if active='1' then
           -- The clipped boundary area appears at tick 28. The serializer
-          -- needs its bank out of reset before the first push at tick 29.
+          -- queues its first beat at tick 29. Keep the reader tail bound
+          -- in peakfinding in sync with changes to this final cut.
           area_valid<='1';
           area_frame<=x"1111" & std_logic_vector(to_signed(lowest,16)) &
             std_logic_vector(running) & std_logic_vector(partial) &

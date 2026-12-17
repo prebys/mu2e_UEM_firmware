@@ -27,8 +27,8 @@ proc build {python mode} {
     set_property XPM_LIBRARIES XPM_MEMORY $project
     config_ip_cache -disable_cache
     set design [get_filesets sources_1]
-    # Distinct diagnostic ID for the FIFO reset candidate (0x6b242f8b).
-    set_property generic {experimental_gate_ack=true uem_build_id=1797533579 use_recycled_v2=true} $design
+    # Distinct diagnostic ID for the buffered FIFO recovery candidate (0x6b24341b).
+    set_property generic {experimental_gate_ack=true uem_build_id=1797534747 use_recycled_v2=true} $design
     set constraint_set [get_filesets constrs_1]
     set synth [get_runs synth_1]
     set impl [get_runs impl_1]

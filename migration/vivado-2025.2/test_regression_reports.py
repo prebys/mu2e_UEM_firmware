@@ -33,8 +33,8 @@ class ReportTests(unittest.TestCase):
         log = self.out / "project/uem.runs/synth_1/runme.log"
         log.parent.mkdir(parents=True)
         (self.out / "inputs.tsv").write_text((build.HERE / "inputs.tsv").read_text())
-        self.assertIn("uem_build_id=1797533579 ", (build.HERE / "build.tcl").read_text())
-        for number, expected in (("1797533579", "PASS"), ("1797442437", "FAIL")):
+        self.assertIn("uem_build_id=1797534747 ", (build.HERE / "build.tcl").read_text())
+        for number, expected in (("1797534747", "PASS"), ("1797533579", "FAIL"), ("1797442437", "FAIL")):
             log.write_text(f"Command: synth_design -top {build.TOP} -part xc7k420tffg1156-2 -verbose\n"
                            "Parameter experimental_gate_ack bound to: 1\nParameter use_recycled_v2 bound to: 1\n"
                            f"Parameter uem_build_id bound to: {number}\n")

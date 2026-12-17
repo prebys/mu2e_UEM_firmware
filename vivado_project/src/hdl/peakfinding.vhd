@@ -63,9 +63,19 @@ architecture Behavioral of peakfinding is
   );
  end component;
 
+ component peak_write_queue
+  port (
+    clk, rst, permit, full, valid : in std_logic;
+    din : in std_logic_vector(63 downto 0);
+    dout : out std_logic_vector(63 downto 0);
+    push, drained : out std_logic
+  );
+ end component;
+
  component recycled_area_fifo
   port (
-    rst, wr_clk, wr_en : in std_logic;
+    rst, wr_clk, wr_en, permit : in std_logic;
+    drained : out std_logic;
     frame : in std_logic_vector(191 downto 0);
     rd_clk, rd_en : in std_logic;
     valid : out std_logic;
@@ -236,6 +246,7 @@ architecture Behavioral of peakfinding is
   signal sumpeak_value : std_logic_vector(31 downto 0);
   signal inwrdata : std_logic;
   signal producer_reset, fifo_reset : std_logic;
+  signal reader_ready, height_read : std_logic;
   --constant peak_count : integer := to_integer(unsigned(inpeakhigh_count));  --81;  --81; 
   --constant sum_count : integer := to_integer(unsigned(inpeakhigh_count));  --123;  --123; 
     
@@ -307,6 +318,8 @@ begin
  producer_reset <= rst or clear_data;
 
  legacy_detector : if not use_recycled_v2 generate
+ reader_ready <= '1';
+ height_read <= peakhigh_rden;
  sum_imp : sumarea_module
    port map (
     rst => producer_reset,
@@ -348,23 +361,88 @@ begin
 
  recycled_detector : if use_recycled_v2 generate
    signal frame : std_logic_vector(191 downto 0);
-   signal height_valid : std_logic;
+   signal height_word : std_logic_vector(63 downto 0);
+   signal height_valid, take_height, heights_drained, areas_drained, area_read : std_logic;
+   -- Standard independent-clock FIFO has one fewer usable word than
+   -- nominal. Reserve space before staging, just as for whole areas.
+   constant capacity : positive := 16383;
+   signal accepted : natural range 0 to capacity := 0;
+   -- 30 slow clocks after *release* = 240 ns = 60 ADC ticks at 250 MHz.
+   constant guard_ticks : positive := 60;
+   signal recovery : natural range 0 to guard_ticks-1 := 0;
+   signal permit, settled : std_logic := '0';
+   signal quiet : natural range 0 to 16 := 0;
+   signal ready_sync : std_logic_vector(1 downto 0) := "00";
+   attribute ASYNC_REG : string;
+   attribute ASYNC_REG of ready_sync : signal is "TRUE";
  begin
    detector : recycled_peak
      port map (
        clk => clk_a, rst => producer_reset, clear_fifo => clear_data, inwr => inwrdata,
        sample0 => data_org0, sample1 => data_org1, sample2 => data_org2, sample3 => data_org3,
        threshold => inthr(15 downto 0), fifo_reset => fifo_reset,
-       height_valid => height_valid, height_word => fifo_peakhigh_data,
+       height_valid => height_valid, height_word => height_word,
        area_valid => wr_peak_sum, area_frame => frame
      );
 
-   wr_peak_height <= height_valid and not fifo_full_height;
+   -- Do not mask detector pulses with FULL. Store every in-capacity
+   -- result, including those produced while the vendor FIFO recovers.
+   take_height <= height_valid when accepted < capacity else '0';
+   heights : peak_write_queue
+     port map (clk_a, fifo_reset, permit, fifo_full_height, take_height,
+               height_word, fifo_peakhigh_data, wr_peak_height, heights_drained);
    areas : recycled_area_fifo
      port map (
        rst => fifo_reset, wr_clk => clk_a, wr_en => wr_peak_sum, frame => frame,
-       rd_clk => clk_b, rd_en => sumarea_rden, valid => sumarea_valid, dout => sumarea_data
+       permit => permit, drained => areas_drained,
+       rd_clk => clk_b, rd_en => area_read, valid => sumarea_valid, dout => sumarea_data
      );
+
+   process(clk_a)
+   begin
+     if rising_edge(clk_a) then
+       if fifo_reset = '1' then
+         recovery <= 0;
+         permit <= '0';
+         accepted <= 0;
+       else
+         -- Register permission so a counter transition cannot glitch WR_EN.
+         if recovery = guard_ticks-1 then
+           permit <= '1';
+         else
+           recovery <= recovery + 1;
+         end if;
+         if take_height = '1' then accepted <= accepted + 1; end if;
+       end if;
+
+       -- A cut area can appear 14 clocks after the last sample and
+       -- enters the serializer on clock 15. Wait through that tail AND
+       -- the actual final FIFO write. Zero gates have no inwr edge.
+       if inwrdata = '1' or clear_data = '1' or fifo_reset = '1' then
+         quiet <= 0;
+         settled <= '0';
+       elsif quiet < 16 then
+         quiet <= quiet + 1;
+         settled <= '0';
+       else
+         settled <= heights_drained and areas_drained;
+       end if;
+     end if;
+   end process;
+
+   -- Withdraw read permission immediately on a CSR abort. Reopen only
+   -- after the registered ADC completion level crosses to the GMII clock.
+   process(clk_b, fifo_reset)
+   begin
+     if fifo_reset = '1' then
+       ready_sync <= "00";
+     elsif rising_edge(clk_b) then
+       ready_sync <= ready_sync(0) & settled;
+     end if;
+   end process;
+   reader_ready <= ready_sync(1);
+   height_read <= peakhigh_rden and ready_sync(1);
+   area_read <= sumarea_rden and ready_sync(1);
 
    -- Unused legacy debug ports. The formatter reads the two FIFOs.
    sumpeak_value <= (others => '0');
@@ -412,7 +490,7 @@ begin
         valid => peakhigh_valid, --outvalid_height, --fifo_valid_height,
         empty => fifo_empty_height,
         dout => peakhigh_data, --fifo_data_out_height,
-        rd_en => peakhigh_rden --rden_height --fifo_rden_height 
+        rd_en => height_read
    );
 
  legacy_areas : if not use_recycled_v2 generate
@@ -465,9 +543,14 @@ begin
 
         when SendPeakfindingHeader =>
           outdone <= '0';
-          dout <= x"aaaaaaaa";
-          outwr <= '1';
-          state <= SendDataPeakHeader;
+          -- Idle already captured even a one-cycle request and its quotas.
+          -- Waiting here prevents consuming quota or emitting half a packet.
+          outwr <= '0';
+          if reader_ready = '1' then
+            dout <= x"aaaaaaaa";
+            outwr <= '1';
+            state <= SendDataPeakHeader;
+          end if;
           
         when SendDataPeakHeader =>
           dout <= x"cccccccc";
