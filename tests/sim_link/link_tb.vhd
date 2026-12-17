@@ -353,9 +353,13 @@ begin
       setting(x"cf000058", 149);
       setting(x"cf000048", 128);
       setting(raw, 16#11#);
-      -- Reject a gate too long to replay, even when the slot is valid.
-      setting(gate, 127);
-      poke(control, bits(4));
+      -- First four slots are valid. Check exact exhaustion, then one
+      -- extra quartet into uninitialized slot 4. No implicit wrapping.
+      setting(gate, 510);
+      setting(control, 64);
+      setting(control, 0);
+      setting(gate, 511);
+      poke(control, bits(64));
       settled(bits(36));
       check(control, zero);
       poke(status, bits(4));
@@ -363,12 +367,12 @@ begin
 
       for test in 0 to 5 loop
         if test < 4 then
-          setting(control, test+4);
+          setting(control, test+64);
         elsif test = 4 then
           setting(control, 0);
           poke(upload, bits(2));
-          check(upload, x"52000b81");
-          poke(control, bits(6));
+          check(upload, x"52000021");
+          poke(control, bits(66));
           settled(bits(36));
           check(control, zero);
           poke(status, bits(4));
@@ -388,8 +392,8 @@ begin
           hread(line_in, expected_crc);
           check(crc, expected_crc);
           poke(crc, expected_crc);
-          check(upload, x"52100f80");
-          setting(control, 6);
+          check(upload, x"52100020");
+          setting(control, 66);
         else
           setting(control, 0);
         end if;
@@ -400,14 +404,14 @@ begin
           check(gate, bits(126));
           poke(status, bits(4));
           poke(upload, zero);
-          check(upload, x"52000f0c");
+          check(upload, x"5200000c");
         end if;
         start_stream;
         if test = 0 then
           -- An idle stream is still armed. Do not switch halfway through a run.
           poke(control, zero);
           settled(bits(34));
-          check(control, bits(4));
+          check(control, bits(64));
           poke(status, bits(2));
         end if;
         self_trigger;
@@ -512,9 +516,11 @@ begin
     started <= '1';
     check(x"cf0000a8", x"55454d31");
     if use_sample_replay then
-      check(x"cf0000ac", x"001d000d");
+      check(x"cf0000ac", x"001d000e");
       check(x"cf0000c0", zero);
-      check(x"cf0000c4", x"52000f00");
+      check(x"cf0000c4", x"52000000");
+      check(x"cf0000d4", x"0000000f");
+      check(x"cf0000d8", zero);
     elsif use_recycled_v2 then
       check(x"cf0000ac", x"001d000c");
     else
@@ -523,7 +529,7 @@ begin
     check(x"cf0000b0", bits(1234));
     check(x"cf0000b4", bits(2));
     if use_sample_replay then
-      check(x"cf0000b8", bits(511));
+      check(x"cf0000b8", bits(1023));
     else
       check(x"cf0000b8", bits(255));
     end if;

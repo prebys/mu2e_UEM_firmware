@@ -24,7 +24,7 @@ for source in "$hdl/uem_replay_ram.vhd" "$work/mapped.vhd"; do
     files=("$hdl/replay_presets.vhd" "$source" "$hdl"/{adc_trigger,recycled_peak}.vhd "$here/replay_tb.vhd")
     if [[ $source == "$work/mapped.vhd" ]]; then
         # GHDL mcode 5.0.1 crashes elaborating its own dual-clock RAM netlist.
-        "${NVC:-nvc}" --std=2008 --ieee-warnings=off-at-0 -a "${files[@]}" -e replay_tb \
+        "${NVC:-nvc}" -M 128m --std=2008 --ieee-warnings=off-at-0 -a "${files[@]}" -e replay_tb \
             -r replay_tb --stop-time=500us --exit-severity=error 2>&1 |tee sim.log
     else
         "$ghdl" -a --std=08 "${files[@]}"

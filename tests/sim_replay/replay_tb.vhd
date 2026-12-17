@@ -6,14 +6,14 @@ use std.textio.all;
 entity replay_tb is end;
 architecture bench of replay_tb is
   signal clk, ext, accept, valid, fifo_rst, reset, enable, hv, av : std_logic := '0';
-  signal select_in : unsigned(1 downto 0) := "00";
+  signal select_in : unsigned(5 downto 0) := (others => '0');
   signal live : std_logic_vector(63 downto 0) := x"0040004000400040";
   signal samples, swapped, height : std_logic_vector(63 downto 0);
   signal area : std_logic_vector(191 downto 0);
   signal bclk, wr, locked : std_logic := '0';
   signal addr : std_logic_vector(15 downto 0);
   signal data, status, crc : std_logic_vector(31 downto 0);
-  signal ready : std_logic_vector(3 downto 0);
+  signal ready : std_logic_vector(63 downto 0);
   signal ticks : natural := 126;
 begin
   bclk <= not bclk after 5 ns;
@@ -27,7 +27,7 @@ begin
     bclk, clk, wr, locked, addr, data, status, crc, ready,
     reset, accept, valid, enable & std_logic_vector(select_in), live, samples);
 
-  -- fmc228_interface.vhd:840 and peakfinding.vhd:277-280 on input 4.
+  -- fmc228_interface.vhd:882 and peakfinding.vhd:277-280 on input 4.
   swapped <= samples(31 downto 0) & samples(63 downto 32);
   detector: entity work.recycled_peak port map(
     clk,fifo_rst,'0',valid,swapped(47 downto 32),swapped(63 downto 48),
@@ -59,23 +59,23 @@ begin
         poke(16#cc#, image(i)(63 downto 32));
         wait until status(1) = '0' for 500 ns;
       end loop;
-      assert crc = expected_crc and status = x"52100B81" report "length/CRC" severity failure;
+      assert crc = expected_crc and status = x"52100021" report "length/CRC" severity failure;
     end procedure;
     variable v, n, elapsed : integer;
   begin
     reset <= '1';
     wait for 20 ns;
     reset <= '0';
-    assert ready = "1111" severity failure;
+    assert ready = x"000000000000000F" severity failure;
     for mode in 0 to 6 loop
       if mode = 6 then
         locked <= '1';
         poke(16#c4#, x"00000002");
-        assert status(2) = '1' and ready = "1111" severity failure;
+        assert status(2) = '1' and ready = x"000000000000000F" severity failure;
         locked <= '0';
         poke(16#c4#, x"00000002");
         poke(16#cc#, x"00000000");
-        assert status(2) = '1' and ready = "0000" severity failure;
+        assert status(2) = '1' and ready = x"0000000000000000" severity failure;
         poke(16#c4#, x"00000002");
         poke(16#c8#, x"00000000");
         poke(16#cc#, x"00000000"); -- still calculating CRC
@@ -83,23 +83,23 @@ begin
         wait for 500 ns;
         poke(16#c4#, x"00000002");
         poke(16#d0#, x"00000000"); -- short
-        assert status(2) = '1' and ready = "0000" severity failure;
+        assert status(2) = '1' and ready = x"0000000000000000" severity failure;
         poke(16#c4#, x"FFFFFFFF");
-        assert ready = "1011" severity failure;
+        assert ready = x"000000000000000B" severity failure;
         readline(custom,src); hread(src,expected_crc);
         for i in image'range loop
           readline(custom,src); hread(src,image(i));
         end loop;
         send_image;
         poke(16#d0#, not expected_crc);
-        assert ready = "0000" and status(2) = '1' severity failure;
+        assert ready = x"0000000000000000" and status(2) = '1' severity failure;
         send_image;
         poke(16#d0#, expected_crc);
-        assert ready = "1111" and status(2 downto 0) = "000" severity failure;
+        assert ready = x"000000000000000F" and status(2 downto 0) = "000" severity failure;
       end if;
       -- Modes 0..3 are fixtures, 4 is live bypass, 5 checks exhaustion, 6 is an upload.
       enable <= '0' when mode=4 else '1';
-      select_in <= to_unsigned(mode mod 4,2);
+      select_in <= to_unsigned(63,6) when mode=5 else to_unsigned(mode mod 4,6);
       ticks <= 127 when mode=5 else 126;
       wait for 64 ns;
       ext <= '1';

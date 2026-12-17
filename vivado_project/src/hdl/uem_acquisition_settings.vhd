@@ -13,7 +13,7 @@ package uem_profile is
     card : std_logic;
     -- Bit 4 selects RAW4. Bit 3 is reserved for pending on bus readback.
     raw_mode : std_logic_vector(4 downto 0);
-    replay : std_logic_vector(2 downto 0); -- enable, slot
+    replay : std_logic_vector(6 downto 0); -- enable, first slot
     first_tick : std_logic_vector(15 downto 0);
   end record;
 
@@ -21,7 +21,7 @@ package uem_profile is
   constant initial_settings : settings_t := (
     buffer_csr => x"00000001", trigger_mask => x"00", prescale => x"0000",
     groups => x"00000001", height_limit => x"00000001", area_limit => x"00000005",
-    card => '0', replay => "000", raw_mode => "00000", first_tick => x"0000", others => x"00000000"
+    card => '0', replay => (others => '0'), raw_mode => "00000", first_tick => x"0000", others => x"00000000"
   );
   function is_setting(address : reg_t) return boolean;
   function changed(old : settings_t; address : reg_t; data : word_t) return settings_t;
@@ -56,7 +56,7 @@ package body uem_profile is
       when x"0078" => p.card := data(0);
       when x"009c" => p.raw_mode := data(4 downto 0);
       when x"00a0" => p.first_tick := data(15 downto 0);
-      when x"00c0" => p.replay := data(2 downto 0);
+      when x"00c0" => p.replay := data(6 downto 0);
       when others => null;
     end case;
     return p;
@@ -95,10 +95,10 @@ package body uem_profile is
       when x"0038" => return (data and x"70fffffe") = x"00000000";
       when x"003c" => return v <= 255;
       when x"0040" | x"0050" => return v <= 65535;
-      when x"0044" => return v <= 300000000 and old.replay(2) = '0';
-      -- For short nonzero gates adc_trigger presents delay+2 quartets.
+      when x"0044" => return v <= 300000000 and old.replay(6) = '0';
+      -- For nonzero gates adc_trigger presents delay+2 quartets.
       when x"00c0" => return v = 0 or
-          (v >= 4 and v <= 7 and unsigned(old.gate_ticks) >= 1 and unsigned(old.gate_ticks) <= 126);
+          (v >= 64 and v <= 127 and unsigned(old.gate_ticks) >= 1 and unsigned(old.gate_ticks) <= 8190);
       when x"0048" => return old.raw_mode(0) = '0' and v >= 1 and v <= 512;
       when x"004c" => return v <= 99;
       when x"0054" => return old.raw_mode(0) = '0' and v <= 511 and data(0) = '1'
@@ -136,13 +136,14 @@ entity uem_acquisition_settings is
     readout_height, readout_area, readout_submax : out word_t;
     config_status : out word_t;
     trigger_inhibit : out std_logic;
-    replay_ready : in std_logic_vector(3 downto 0) := "0000"; -- bus domain
+    replay_ready : in std_logic_vector(63 downto 0) := (others => '0'); -- bus domain
     stream_on : in std_logic := '0' -- ADC domain
   );
 end entity;
 
 architecture rtl of uem_acquisition_settings is
-  type transfer_t is (Idle, ValidateWrite, WaitAck);
+  type transfer_t is (Idle, ValidateWrite, CheckSlot, WaitAck);
+  signal slot_index, slots_left : unsigned(5 downto 0) := (others => '0');
   signal state : transfer_t := Idle;
   signal recovery, superseded : std_logic := '0';
   signal committed, applied : settings_t := initial_settings;
@@ -174,6 +175,7 @@ begin
   process (bus_clk)
     variable reg : reg_t;
     variable value : word_t;
+    variable final_offset : unsigned(12 downto 0);
   begin
     if rising_edge(bus_clk) then
       busy_sync <= busy_sync(0) & busy_adc;
@@ -192,15 +194,34 @@ begin
       case state is
         when Idle => null;
         when ValidateWrite =>
-          if not valid(committed, reg, value) or
-             (reg = x"00c0" and value(2) = '1' and
-              replay_ready(to_integer(unsigned(value(1 downto 0)))) = '0') then
+          if not valid(committed, reg, value) then
             invalid_error <= '1';
             rejected <= '1';
             state <= Idle;
+          elsif use_sample_replay and reg = x"00c0" and value(6) = '1' then
+            -- The last of gate_ticks+2 valid quartets has offset gate_ticks+1.
+            final_offset := unsigned(committed.gate_ticks(12 downto 0)) + 1;
+            slot_index <= unsigned(value(5 downto 0));
+            slots_left <= final_offset(12 downto 7);
+            state <= CheckSlot;
           else
             tag <= not tag;
             state <= WaitAck;
+          end if;
+        when CheckSlot =>
+          -- Validate one 128-quartet slot per bus clock. Pending locks
+          -- uploads through the ADC acknowledgement. Reject holes and wrap.
+          if replay_ready(to_integer(slot_index)) = '0' or
+             (slot_index = 63 and slots_left /= 0) then
+            invalid_error <= '1';
+            rejected <= '1';
+            state <= Idle;
+          elsif slots_left = 0 then
+            tag <= not tag;
+            state <= WaitAck;
+          else
+            slot_index <= slot_index + 1;
+            slots_left <= slots_left - 1;
           end if;
         when WaitAck =>
           if ack_sync(2) = tag then

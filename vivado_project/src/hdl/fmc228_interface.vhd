@@ -407,7 +407,7 @@ end component;
 
   signal selected_ch3 : std_logic_vector(63 downto 0);
   signal replay_status, replay_crc : std_logic_vector(31 downto 0);
-  signal replay_ready : std_logic_vector(3 downto 0);
+  signal replay_ready : std_logic_vector(63 downto 0);
   signal bus_profile, adc_profile : settings_t;
   signal config_status, readout_submax : std_logic_vector(31 downto 0);
   signal profile_write, source_change, decision_busy, stream_enabled : std_logic;
@@ -858,7 +858,7 @@ begin
     -- Pending covers the entire arm/disarm round trip, including the
     -- interval where the ADC has committed but the bus has yet to see it.
     locked <= config_status(3) or config_status(4) or bus_profile.buffer_csr(31)
-              or bus_profile.replay(2) or stream_sync(1);
+              or bus_profile.replay(6) or stream_sync(1);
     sample_source : entity work.uem_replay_ram
       port map (
         bus_clk => busclk, adc_clk => jesd204_core_clk,
@@ -871,7 +871,7 @@ begin
   end generate;
   bypass_gen : if not use_sample_replay generate
     selected_ch3 <= adc_data_out(3);
-    replay_ready <= "0000";
+    replay_ready <= (others => '0');
     replay_status <= x"f8f8f8f8";
     replay_crc <= x"f8f8f8f8";
   end generate;
@@ -1309,7 +1309,7 @@ begin
             when x"00ac" =>
               -- Keep the version tied to the detector actually elaborated.
               if use_sample_replay then
-                latched_data <= x"001d000d"; -- v29.13 replay candidate
+                latched_data <= x"001d000e"; -- v29.14 replay candidate
               elsif use_recycled_v2 then
                 latched_data <= x"001d000c"; -- v29.12
               else
@@ -1324,9 +1324,9 @@ begin
                 -- Bit 5: checked settings and coordinated stream drain.
                 -- Bit 6: coordinated reader reset and partial-packet cancellation.
                 -- Bit 7: simultaneous four-channel raw capture.
-                -- Bit 8: programmable input-4 replay.
+                -- Bits 8 and 9: input-4 replay and 64-slot continuous addressing.
                 if use_sample_replay then
-                  latched_data <= x"000001ff";
+                  latched_data <= x"000003ff";
                 else
                   latched_data <= x"000000ff";
                 end if;
@@ -1339,12 +1339,20 @@ begin
               latched_data <= bus_profile.gate_ticks;
             when x"00c0" =>
               if use_sample_replay then
-                latched_data <= (31 downto 3 => '0') & bus_profile.replay;
+                latched_data <= (31 downto 7 => '0') & bus_profile.replay;
               else
                 latched_data <= x"f8f8f8f8";
               end if;
             when x"00c4" => latched_data <= replay_status;
             when x"00d0" => latched_data <= replay_crc;
+            when x"00d4" | x"00d8" =>
+              if not use_sample_replay then
+                latched_data <= x"f8f8f8f8";
+              elsif iobus.io_address(15 downto 0) = x"00d4" then
+                latched_data <= replay_ready(31 downto 0);
+              else
+                latched_data <= replay_ready(63 downto 32);
+              end if;
             when address_gate_status =>
               latched_data <= config_status;
             when address_fmc228_raw_adc =>

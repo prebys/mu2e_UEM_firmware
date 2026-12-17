@@ -1,4 +1,4 @@
--- One 512 x 64 simple dual-port RAM. The bus owns writes only while
+-- 8192 x 64 simple dual-port RAM. The bus owns writes only while
 -- disarmed. The ADC owns reads only after an acknowledged arm request.
 library ieee;
 use ieee.std_logic_1164.all;
@@ -12,51 +12,75 @@ entity uem_replay_ram is
     addr : in std_logic_vector(15 downto 0);
     data : in std_logic_vector(31 downto 0);
     status, checksum : out std_logic_vector(31 downto 0);
-    ready_slots : out std_logic_vector(3 downto 0);
+    ready_slots : out std_logic_vector(63 downto 0);
 
     gate_reset, gate_accept, sample_valid : in std_logic;
-    mode : in std_logic_vector(2 downto 0);
+    mode : in std_logic_vector(6 downto 0);
     adc_in : in std_logic_vector(63 downto 0);
     samples : out std_logic_vector(63 downto 0)
   );
 end entity;
 
 architecture rtl of uem_replay_ram is
-  signal ram : replay_memory_t := presets;
-  attribute ram_style : string;
-  attribute ram_style of ram : signal is "block";
+  -- Each 8192 x 4 slice fits one RAMB36. All sixteen read in parallel,
+  -- so the 250 MHz path does not need a 16-to-1 output multiplexor.
+  type slice_t is array(0 to 8191) of std_logic_vector(3 downto 0);
+  function initial_slice(index : natural) return slice_t is
+    variable contents : slice_t := (others => (others => '0'));
+  begin
+    for i in presets'range loop
+      contents(i) := presets(i)(4*index+3 downto 4*index);
+    end loop;
+    return contents;
+  end function;
 
   signal held, loading, error, store_word : std_logic := '0';
-  signal published : std_logic_vector(3 downto 0) := "1111";
-  signal slot : unsigned(1 downto 0) := "00";
+  signal published : std_logic_vector(63 downto 0) := x"000000000000000F";
+  signal slot : unsigned(5 downto 0) := (others => '0');
   signal halves : unsigned(8 downto 0) := (others => '0');
-  signal bus_addr : unsigned(8 downto 0);
+  signal bus_addr : unsigned(12 downto 0);
   signal bus_word : std_logic_vector(63 downto 0);
   signal crc : std_logic_vector(31 downto 0) := (others => '1');
   signal shift_data : std_logic_vector(31 downto 0);
   signal remaining : natural range 0 to 32 := 0;
   signal crc_busy : std_logic;
 
-  signal read_addr : unsigned(8 downto 0) := (others => '0');
+  signal read_addr : unsigned(12 downto 0) := (others => '0');
   signal ram_q, word_q : std_logic_vector(63 downto 0);
   signal playing, prime, advance, fetch, shift_word, final_fetch, last, done : std_logic := '0';
 begin
   -- Register the write inputs before the RAM. There is at least one
   -- full CRC interval between the last write and publication.
-  process (bus_clk)
+  slices : for i in 0 to 15 generate
+    constant lo : natural := 4*i;
+    signal ram : slice_t := initial_slice(i);
+    attribute ram_style : string;
+    attribute ram_style of ram : signal is "block";
   begin
-    if rising_edge(bus_clk) then
-      if store_word = '1' then
-        ram(to_integer(bus_addr)) <= bus_word;
+    process (bus_clk)
+    begin
+      if rising_edge(bus_clk) then
+        if store_word = '1' then
+          ram(to_integer(bus_addr)) <= bus_word(lo+3 downto lo);
+        end if;
       end if;
-    end if;
-  end process;
+    end process;
+
+    process (adc_clk)
+    begin
+      if rising_edge(adc_clk) then
+        if fetch = '1' then
+          ram_q(lo+3 downto lo) <= ram(to_integer(read_addr));
+        end if;
+      end if;
+    end process;
+  end generate;
 
   crc_busy <= '1' when remaining /= 0 else '0';
   checksum <= not crc;
-  ready_slots <= published when loading = '0' else "0000";
-  status <= x"52" & "000" & std_logic_vector(halves) & published &
-            std_logic_vector(slot) & "00" & locked & error & crc_busy & loading;
+  ready_slots <= published when loading = '0' else (others => '0');
+  status <= x"52" & "000" & std_logic_vector(halves) & "00" &
+            std_logic_vector(slot) & locked & error & crc_busy & loading;
 
   process (bus_clk)
   begin
@@ -78,10 +102,10 @@ begin
          (addr = x"00C4" or addr = x"00C8" or addr = x"00CC" or addr = x"00D0") then
         if locked = '1' or crc_busy = '1' then
           error <= '1';
-        elsif addr = x"00C4" and unsigned(data) <= 3 then
+        elsif addr = x"00C4" and unsigned(data) <= 63 then
           -- BEGIN invalidates the destination even if the host disappears.
-          slot <= unsigned(data(1 downto 0));
-          published(to_integer(unsigned(data(1 downto 0)))) <= '0';
+          slot <= unsigned(data(5 downto 0));
+          published(to_integer(unsigned(data(5 downto 0)))) <= '0';
           halves <= (others => '0');
           loading <= '1';
           error <= '0';
@@ -124,9 +148,6 @@ begin
   process (adc_clk)
   begin
     if rising_edge(adc_clk) then
-      if fetch = '1' then
-        ram_q <= ram(to_integer(read_addr));
-      end if;
       if shift_word = '1' then
         word_q <= ram_q;
       end if;
@@ -138,13 +159,13 @@ begin
     if rising_edge(adc_clk) then
       prime <= '0';
       advance <= prime;
-      if gate_reset = '1' or mode(2) = '0' then
+      if gate_reset = '1' or mode(6) = '0' then
         playing <= '0';
         advance <= '0';
         done <= '0';
       elsif gate_accept = '1' then
         playing <= '1';
-        read_addr <= unsigned(mode(1 downto 0)) & "0000000";
+        read_addr <= unsigned(mode(5 downto 0)) & "0000000";
         prime <= '1';
         advance <= '0';
         final_fetch <= '0';
@@ -152,7 +173,8 @@ begin
         done <= '0';
       else
         if fetch = '1' then
-          if read_addr(6 downto 0) = 127 then
+          -- A gate can cross any number of slot boundaries. Never wrap.
+          if read_addr = 8191 then
             final_fetch <= '1';
           else
             read_addr <= read_addr + 1;
