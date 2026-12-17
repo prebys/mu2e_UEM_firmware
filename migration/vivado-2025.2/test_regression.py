@@ -82,9 +82,12 @@ class RegressionTests(unittest.TestCase):
         self.assertFalse((out / "src/ip" / build.JESD).exists())
         hdl = out / "src/hdl"
         self.assertIn("entity work.uem_cgs", (hdl / "jesd204_adc.vhd").read_text())
+        card = (hdl / "fmc228_interface.vhd").read_text()
+        self.assertEqual(card.count("entity work.uem_cgs_reset"), 1)
+        self.assertEqual(card.count("reset_core => cgs_reset_core"), 2)
         self.assertNotIn("AlignChar", (hdl / "ilas.vhd").read_text())
         self.assertIn("use_sample_replay", (hdl / "top_fmc228_pcie.vhd").read_text())
-        for path in ("uem_cgs.vhd", "ilas.vhd", "jesd204_adc.vhd"):
+        for path in ("uem_cgs.vhd", "ilas.vhd", "jesd204_adc.vhd", "fmc228_interface.vhd"):
             original = (hdl / path).read_bytes()
             (hdl / path).write_bytes(original + b"-- changed")
             with self.assertRaisesRegex(ValueError, "checksum"):

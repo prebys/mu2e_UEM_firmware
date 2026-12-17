@@ -34,10 +34,10 @@ def rows():
 
 
 def gtx_rows(original):
-    # The two ADC files are patched only in staging. Pin their resulting bytes
+    # The three ADC files are patched only in staging. Pin their resulting bytes
     # alongside the three new VHDL inputs, independently of the patch itself.
     overlay = [line.split("\t") for line in (HERE / "gtx-rx/inputs.tsv").read_text().splitlines()]
-    replace = {"hdl/ilas.vhd", "hdl/jesd204_adc.vhd", f"ip/{JESD}/{JESD}.xci"}
+    replace = {"hdl/ilas.vhd", "hdl/jesd204_adc.vhd", "hdl/fmc228_interface.vhd", f"ip/{JESD}/{JESD}.xci"}
     return [r for r in original if r[2] not in replace] + overlay
 
 

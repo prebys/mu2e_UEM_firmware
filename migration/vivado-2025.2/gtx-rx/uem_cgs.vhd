@@ -1,3 +1,26 @@
+-- Both ADCs use the same 250 MHz clock. Cross the common bus reset once
+-- so their training controllers always see the same reset edge.
+library ieee;
+use ieee.std_logic_1164.all;
+
+entity uem_cgs_reset is
+  port (core_clk, reset : in std_logic; reset_core : out std_logic);
+end entity;
+
+architecture rtl of uem_cgs_reset is
+  signal pipe : std_logic_vector(1 downto 0) := "11";
+  attribute ASYNC_REG : string;
+  attribute ASYNC_REG of pipe : signal is "TRUE";
+begin
+  process (core_clk)
+  begin
+    if rising_edge(core_clk) then
+      pipe <= pipe(0) & reset;
+    end if;
+  end process;
+  reset_core <= pipe(1);
+end architecture;
+
 -- One controller per four-lane ADC. The ADC keeps sending K28.5 while
 -- training is high (SYNC~ low), even after both GTX align enables drop.
 library ieee;
@@ -7,6 +30,7 @@ entity uem_cgs is
   port (
     core_clk, bus_clk : in std_logic;
     reset, request, rx_ready : in std_logic;  -- bus domain, request held until busy
+    reset_core : in std_logic;               -- shared in the ADC domain
     commas, clean, lane_busy, user_data : in std_logic_vector(3 downto 0);
     comma_enable, training : out std_logic;
     busy, data_valid : out std_logic           -- bus domain
@@ -24,11 +48,10 @@ architecture rtl of uem_cgs is
   signal train, enable, active, valid : std_logic := '0';
 
   signal request_meta, start, ready_bus, ready_meta, ready : std_logic := '0';
-  signal reset_meta, reset_core : std_logic := '1';
   signal busy_meta, busy_bus, valid_meta, valid_bus : std_logic := '0';
   attribute ASYNC_REG : string;
-  attribute ASYNC_REG of request_meta, start, ready_meta, ready, reset_meta,
-                         reset_core, busy_meta, busy_bus, valid_meta, valid_bus : signal is "TRUE";
+  attribute ASYNC_REG of request_meta, start, ready_meta, ready,
+                         busy_meta, busy_bus, valid_meta, valid_bus : signal is "TRUE";
 begin
   training <= train;
   comma_enable <= enable;
@@ -44,8 +67,6 @@ begin
       start <= request_meta;
       ready_meta <= ready_bus;
       ready <= ready_meta;
-      reset_meta <= reset;
-      reset_core <= reset_meta;
     end if;
   end process;
 

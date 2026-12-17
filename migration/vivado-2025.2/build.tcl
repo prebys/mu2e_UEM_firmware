@@ -159,6 +159,13 @@ proc build {python mode} {
     if {[llength $failures]} { error "IP migration incomplete:\n[join $failures \n]" }
 
     foreach name $managed { generate_target all [get_ips $name] }
+    # No active instance requests this FIFO's synthesis run. The XSim
+    # regression still exercises the exact audited IP in both model forms.
+    if {$mode eq "gtx"} {
+        create_ip_run [get_files -all $out/src/ip/fifo_generator_0/fifo_generator_0.xci]
+        launch_runs fifo_generator_0_synth_1 -jobs 1
+        check_run fifo_generator_0_synth_1 synth_design
+    }
     update_compile_order -fileset sources_1
     report_compile_order -sources -used_in synthesis -file $reports/source-order.rpt
     report_compile_order -constraints -used_in implementation -file $reports/constraint-order.rpt
@@ -204,8 +211,8 @@ proc implement {out reports top mode} {
         check_timing $reports/timing.rpt
         set fp [open $reports/cdc.rpt]
         while {[gets $fp row] >= 0} {
-            if {[regexp {CDC-[0-9]+ +Critical .*([/]jesd204_phy_imp/|[/]cgs_control/)} $row]} {
-                error "Critical receiver crossing: $row"
+            if {[regexp {CDC-[0-9]+ +Critical .*/(jesd204_phy_imp/|cgs_control/|cgs_reset_sync/|replay_gen[./])} $row]} {
+                error "Critical receiver or replay crossing: $row"
             }
         }
         close $fp

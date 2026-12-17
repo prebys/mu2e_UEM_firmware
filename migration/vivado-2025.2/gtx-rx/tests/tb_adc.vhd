@@ -10,6 +10,7 @@ end entity;
 architecture test of tb_adc is
   signal drp_clk, core_clk : std_logic := '0';
   signal reset : std_logic := '1';
+  signal reset_core : std_logic;
   signal request, descramble : std_logic := '0';
   signal sync, busy, valid, qpll_lock : std_logic;
   signal lane_sync : std_logic_vector(31 downto 0);
@@ -22,9 +23,11 @@ begin
   drp_clk <= not drp_clk after 5 ns;
   core_clk <= not core_clk after 2 ns;
 
+  reset_sync : entity work.uem_cgs_reset port map (core_clk, reset, reset_core);
   dut : entity work.jesd204_adc
     port map (
       rxn_in => "1111", rxp_in => "0000", reset => reset,
+      reset_core => reset_core,
       refclk => core_clk, core_clk => core_clk, qpll_lock => qpll_lock,
       jesd204_sysref => '0', enable_descrambler => descramble,
       adc_data_a => adc_a, adc_data_b => adc_b, adc_dv => valid,
@@ -301,7 +304,11 @@ begin
     invalid <= (others => x"0");
     cycles(15);
     reset <= '0';
-    cycles(64);
+    cycles(1);
+    assert reset_core = '1' report "Early reset release" severity failure;
+    cycles(1);
+    assert reset_core = '0' report "Late reset release" severity failure;
+    cycles(62);
     locked <= '1';
     cycles(10);
     fsm_done <= "1111";

@@ -9,6 +9,7 @@ architecture test of tb_serial_adc is
   signal drp, refclk, core, request, start_ilas : std_logic := '0';
   signal wrong_sign : boolean := false;
   signal reset : std_logic := '1';
+  signal reset_core : std_logic;
   signal lock, sync, busy, valid : std_logic;
   signal p, n : std_logic_vector(3 downto 0);
   signal offsets : std_logic_vector(31 downto 0);
@@ -18,9 +19,11 @@ begin
   refclk <= not refclk after 2 ns;
   core <= transport refclk after 600 ps;
   n <= not p;
+  reset_sync : entity work.uem_cgs_reset port map (core, reset, reset_core);
   dut : entity work.jesd204_adc
     port map (
       rxp_in => p, rxn_in => n, reset => reset, refclk => refclk,
+      reset_core => reset_core,
       core_clk => core, clk => drp, qpll_lock => lock, jesd204_sysref => '0',
       enable_descrambler => '0', align_cgs => request, align_busy => busy,
       sync => sync, lane_sync => offsets, adc_dv => valid,
