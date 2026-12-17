@@ -124,6 +124,7 @@ begin
     end procedure;
   begin
     wait on gates;
+    report "GATE_START " & natural'image(gates) & " " & integer'image(now / 1 ps);
     if replay_test then
       -- Positive, changing live samples are distinct on all four inputs.
       advance(7);

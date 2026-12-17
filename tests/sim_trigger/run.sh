@@ -26,3 +26,8 @@ done
 for variant in -guse_ack=false -gbuild_id=0 -gbuild_id=1234 -gbuild_id=2147483647; do
   "$ghdl" -r --std=08 -frelaxed-rules fmc_trigger_tb "$variant" --assert-level=error
 done
+# Check both the pipelined v29.12 identity and the v29.14 replay identity.
+"$ghdl" -r --std=08 -frelaxed-rules fmc_trigger_tb -guse_recycled_v2=true -gminor=12 \
+  -gbuild_id=1797442437 --assert-level=error
+"$ghdl" -r --std=08 -frelaxed-rules fmc_trigger_tb -guse_recycled_v2=true -gminor=14 \
+  -guse_sample_replay=true -gfeatures=1023 -gbuild_id=1797535645 --assert-level=error

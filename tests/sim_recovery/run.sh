@@ -4,8 +4,11 @@ set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 hdl="$here/../../vivado_project/src/hdl"
 simulator=${1:-ghdl}
-if [[ $# -gt 2 || ( $# -eq 2 && $2 != raw4 ) ]]; then
-    echo "usage: $0 [ghdl|nvc] [raw4]" >&2
+if [[ $# -eq 3 && $simulator = ghdl && $2 = pipelined ]]; then
+    mkdir -- "$3"
+    traces=$(cd -- "$3" && pwd)
+elif [[ $# -gt 2 || ( $# -eq 2 && $2 != raw4 ) ]]; then
+    echo "usage: $0 [ghdl|nvc] [raw4] or $0 ghdl pipelined NEW_TRACE_DIR" >&2
     exit 2
 fi
 case $simulator in
@@ -39,6 +42,9 @@ analyze hep337dev "$hdl"/{iobus,fmc228,adc_spi,lmk_spi,hmc_spi}.vhd \
     "$here/jesd_model.vhd" "$here/../sim_udp/fifo_models.vhd" \
     "$hdl"/{adc_trigger,sumarea_module,event_module,uem_readout_control,uem_stream_adc,uem_acquisition_settings,replay_presets,uem_replay_ram,uem_raw_readout,lfsr_n,gbe_stream_buffer}.vhd \
     "$hdl"/{recycled_peak,recycled_area_fifo,peakfinding,peakdata_stream,fmc228_interface}.vhd
+if [[ ${2:-} = pipelined ]]; then
+    analyze hep337dev "$here/../sim_link/fifo_observer.vhd"
+fi
 analyze work "$here/reader_tb.vhd" "$here/reset_edges_tb.vhd"
 
 if [[ $simulator == ghdl ]]; then
@@ -62,6 +68,19 @@ run() {
     fi
     grep -o 'PASS .*' trial.log
 }
+
+if [[ ${2:-} = pipelined ]]; then
+    # Interrupt a partial packet and rearm after both short and long delays.
+    # A one-tick gate avoids the legacy detector's pulse-shape fixture.
+    for phase in 500 1500 2500 3500 4500 5500 6500 7500; do
+        for delay in 20 200; do
+            run -guse_recycled_v2=true -ggate_ticks=1 -gquota=1 -gscenario=partial \
+                -greset_offset=5 "-gphase_ps=$phase" "-gretrigger_ns=$delay"
+            cp trial.log "$traces/$delay-$phase.log"
+        done
+    done
+    exit 0
+fi
 
 # Interrupt capture and each of the four channel blocks. Check the canceled
 # packet releases its credits and leaves no samples in the next event.
