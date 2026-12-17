@@ -1,4 +1,6 @@
-This repository documents the Xilinx Vivado project required to run the FPGA in the Vadatech microTCA crate. Main instructions are found here: https://eprebys.faculty.ucdavis.edu/mu2e-uem-microtca-firmware-notes/
+This repository documents the Xilinx Vivado project required to run the FPGA in the Vadatech microTCA crate. Historical firmware notes: https://eprebys.faculty.ucdavis.edu/mu2e-uem-microtca-firmware-notes/
+
+For the March 2026 ghost-bunch results and downloadable paper figures, see [Mu2e ghost bunches at IPAC 2026](https://github.com/prebys/mu2e_UEM_firmware/tree/eddc63987ef9a639c270f6837a61d989cdd60aac/documentation_texts/ipac2026).
 
 For help installing ROOT and Vivado on AlmaLinux, see [this page](documentation_texts/software_installation_tips.md).
 
@@ -12,14 +14,14 @@ For a list of ways to contribute / a to-do list, see the [to_contribute](documen
 ## Programming the FPGA
 Two methods. First, using SSH to upload the bit file directly. This can be done in a typical SSH session without VNC:
 1. Navigate to [`/disk2/mu2e/mu2e_UEM_firmware/socketudp/`](socketudp)
-2. Run [`./fpga_upgrade`](socketudp/fpga_upgrade). It should run a bunch of commands. Ask someone on the project for the root password. By default, this command will use the most recently compiled bit file from the Vivado project at [`mu2e_UEM_firmware.runs/impl_1/top_fmc228_pcie.bit`](mu2e_UEM_firmware.runs/impl_1/top_fmc228_pcie.bit). However, if you call `./fpga_upgrade original`, it will use the original bitfile packaged with the project from Minh at [`.../impl_1_old/top_fmc228_pcie_default.bit`](mu2e_UEM_firmware.runs/impl_1_old/top_fmc228_pcie_default.bit)
+2. The [uploader](socketudp/fpga_upgrade) accepts a bitfile path. With no argument it uses the station build at `/disk2/mu2e/mu2e_UEM_firmware/mu2e_UEM_firmware.runs/impl_1/top_fmc228_pcie.bit`.
 
 Second method, the old method, using VNC to open Vivado and program the bit file through the Vivado hardware manager:
 1. Connect to `mu2euem@mu2euem.dhcp.fnal.gov` via [VNC](documentation_texts/vnc_instructions.md) (ask someone for device password).
 2. In one terminal window, type the command `minicomA` to open a minicom terminal window.
 3. In a new terminal window, navigate to `/disk2/mu2e/mu2e_UEM_firmware/` (this is the location of the base directory of this GitHub repository on the mu2euem device).
 4. Run the command `vivado mu2e_UEM_firmware.xpr`. A Vivado window should open up. (Trying to open Vivado through SSH is unusably slow, which is why we need to use VNC).
-5. Go to `Hardware Manager` ⇨ `Open Target` ⇨ `Auto Connect` ⇨ `Program Device` ⇨ Choose a bitfile. Main bitfile to be used when programming the FPGA is [`bitfiles/top_fmc228_pcie_v1.bit`](bitfiles/top_fmc228_pcie_v1.bit)
+5. Go to `Hardware Manager` ⇨ `Open Target` ⇨ `Auto Connect` ⇨ `Program Device` ⇨ Choose the approved image for the target. See the [bitfile history](bitfiles/bitfile_notes.md).
 6. In the `minicomA` window, once the programming is finished, a message should pop saying "Purdue debug monitor 1.00 - AMC502+XAUI+FMC228(1) version.", and you should be able to start typing into the minicom window.
 
 As a potential third method, one can run Vivado in TCL command line mode and program it remotely through that. Here is someone's GitHub project of [them doing this](https://github.com/HackerFoo/nitefury-popr/blob/master/scripts/program.tcl).
@@ -42,16 +44,12 @@ Assuming you've properly [programmed the FPGA](#programming-the-fpga) and [set u
 ## Plotting data
 
 ### Using ROOT files
-- Run `make clean` and `make` in the directory: [`/FMC228_v4/`](FMC228_v4)
-- Inside [`FMC228_v4/convertFMC228`](FMC228_v4/convertFMC228): [`./read_binary_FMC228_longpeakfinding_v6 <path to input root file> <path to output> <no. of events>`](FMC228_v4/convertFMC228/read_binary_FMC228_longpeakfinding_v6)
-- To read this tree and plot several things : [`ShowProf_rawevent1.C`](FMC228_v4/macros/ShowProf_rawevent1.C) inside [`/FMC228_v4/macros/`](FMC228_v4/macros).
+- Run `make clean` and `make` in the directory: [`/FMC228_v4/`](old_files/FMC228_v4)
+- Inside [`FMC228_v4/convertFMC228`](old_files/FMC228_v4/convertFMC228): [`./read_binary_FMC228_longpeakfinding_v6 <path to input root file> <path to output> <no. of events>`](old_files/FMC228_v4/convertFMC228/read_binary_FMC228_longpeakfinding_v6)
+- To read this tree and plot several things : [`ShowProf_rawevent1.C`](old_files/FMC228_v4/macros/ShowProf_rawevent1.C) inside [`/FMC228_v4/macros/`](old_files/FMC228_v4/macros).
 
 ### Using `hex_check.py`
-You can also use [`/socketudp/hex_check.py`](socketudp/hex_check.py) to plot data. Images go into [`/socketudp/img/`](socketudp/img). Usage of the file is like:
-
-``python3 hex_check.py <.dat data file>``
-
-Inside the Python file at the top in the first few lines are various configuration options that are explained by the comments in the file.
+From the repository root, run `python3 -m python_analysis.hex_check` to decode the capture selected in [hex_check_config.py](python_analysis/hex_check_config.py). The default expects the March 2026 file in `socketudp/data/`. To select another capture, pass its absolute path as the first argument. The command prints the capture headers, event counts and processing time.
 
 ## Other misc. info
 #### IP addresses:  
