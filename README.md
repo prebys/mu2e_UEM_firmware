@@ -1,6 +1,6 @@
 This repository documents the Xilinx Vivado project required to run the FPGA in the Vadatech microTCA crate. Historical firmware notes: https://eprebys.faculty.ucdavis.edu/mu2e-uem-microtca-firmware-notes/
 
-For the March 2026 ghost-bunch results and downloadable paper figures, see [Mu2e ghost bunches at IPAC 2026](https://github.com/prebys/mu2e_UEM_firmware/tree/eddc63987ef9a639c270f6837a61d989cdd60aac/documentation_texts/ipac2026).
+For the March 2026 ghost-bunch results and downloadable paper figures, see [Mu2e ghost bunches at IPAC 2026](documentation_texts/ipac2026/README.md).
 
 For help installing ROOT and Vivado on AlmaLinux, see [this page](documentation_texts/software_installation_tips.md).
 

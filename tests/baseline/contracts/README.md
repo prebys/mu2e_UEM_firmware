@@ -1,0 +1,14 @@
+# UEM project contracts
+
+Run `run.sh` from any directory. The default is the checked-in XPR in the checkout containing the suite. Set `UEM_ROOT` to another checkout to run a frozen copy of the checks. Set `UEM_XPR` to the actual generated XPR to inspect an alternative build. The first output line identifies the file inspected.
+
+The oracle is the active input configuration at `eddc63987ef9a639c270f6837a61d989cdd60aac`. The checks follow the source and constraint sets selected by the synthesis and implementation runs. XDC digests cover the ordered commands after whitespace and full-line comments are removed. These detect edits to placement, clock periods, waveforms, generated clocks, exceptions and their endpoint expressions. An equivalent Tcl rewrite can trigger a difference. Inspect the changed queries in the routed design before accepting it.
+
+The selected design instantiates a single-lane 1000BASE-X PCS/PMA on AMC lane 0. Two four-lane JESD receivers use the same 250 MHz reference and the 100 MHz control clock. The active FMC card provides stream 0 to the GbE block. XAUI appears in the UART banner and a separate archived IP directory. The original top contains PCIe placeholders. Neither the XAUI IP nor a PCIe DMA core participates in the saved active project.
+
+## Source limitations and bench evidence
+
+- The four XDC files contain ten package-pin targets without a matching declared top-level port (AMC RX/TX 2 and 3, and the `clk125mhz1` pair). The top declares the AMC RX/TX 4–7 and `clk156_25mhz2` pairs without package-pin assignments in those files. Confirm surviving ports, exception endpoint matches, unconstrained clocks and UCIO/NSTD DRCs on the implemented netlist.
+- The two SYSREF input buffers feed clock-frequency monitoring. The top passes `fmc_sysref` to the FMC interface without driving that vector. The JESD receiver declares `jesd204_sysref` without consuming it. Check lane alignment, samples per channel and restart reproducibility on the bench. A frequency reading alone does not establish deterministic latency.
+- The XCI checks read the six direct IP-XACT XML customizations and log their VLNVs. Where the tool writes another format or replaces the project with Tcl, inspect the generated project and compare effective properties with Vivado. A run that still targets the archived XPR covers only the archived inputs. The RTL checks compare selected active instance connections and reset bit assignments. Synthesis binding, IP compatibility/licenses, CDC safety, transceiver lock, and reset release on a physical device require independent evidence.
+- The ELF check verifies a single scoped implementation image, its MicroBlaze architecture and reset entry, loadable segment bounds, and the linked 1.01 banner. Confirm the embedded BRAM contents against that ELF after generating the new design and read the banner on the bench. Static inspection does not execute the monitor.
