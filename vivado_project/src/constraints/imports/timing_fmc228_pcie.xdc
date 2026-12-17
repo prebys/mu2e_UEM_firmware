@@ -39,10 +39,6 @@ create_generated_clock -name slave_bcoclk -source [get_pins amc502_imp/slave_pll
 #
 #  Outputs
 #
-set_output_delay -clock [get_clocks clk100mhz1_p] 0.000 [get_ports {nuled[0]}]
-set_output_delay -clock [get_clocks clk100mhz1_p] 0.000 [get_ports {nuled[1]}]
-set_output_delay -clock [get_clocks clk100mhz1_p] 0.000 [get_ports {nuled[2]}]
-set_output_delay -clock [get_clocks clk100mhz1_p] 0.000 [get_ports {nuled[3]}]
 set_output_delay -clock [get_clocks clk100mhz1_p] 0.000 [get_ports fpga_tx_uart]
 
 #
@@ -113,7 +109,5 @@ set_clock_groups -asynchronous -group [get_clocks -of_objects [get_pins mmcm_imp
 
 set_clock_groups -asynchronous -group [get_clocks slave_bcoclk] -group [get_clocks fmc228_dclkout0_p]
 
-set_false_path -from [get_pins {FSM_onehot_state_reg[2]/C}] -to [get_ports {nuled[3]}]
-set_false_path -from [get_pins {FSM_onehot_state_reg[3]/C}] -to [get_ports {nuled[0]}]
-set_false_path -from [get_pins {FSM_onehot_state_reg[5]/C}] -to [get_ports {nuled[2]}]
-set_false_path -from [get_pins {FSM_onehot_state_reg[4]/C}] -to [get_ports {nuled[1]}]
+# AMC502 front-panel visual indicators
+set_false_path -to [get_ports {nuled[*]}]

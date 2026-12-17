@@ -16,7 +16,7 @@ XDC = {
     "pins_amc502.xdc": "9fec8a8da5d8ba2852c486bba3fc118b8a1f151b0805e2e4f99291451a2cf31c",
     "pins_fmc228_fmc0.xdc": "106074537b0bf15618196e7adbe6451b8eafa23c61987e005e064d13a829302f",
     "pins_fmc228_fmc1.xdc": "8da55c72f22002d30cd920c9e04c3d9a7c5b5a3e84497c919fcaccae4a2f6161",
-    "timing_fmc228_pcie.xdc": "e235b8572382a1584bd2412ec1e33d7f108bb2edc9514a32e081fbd66ee16301",
+    "timing_fmc228_pcie.xdc": "f053cd88d591c299d649444d4a88318df1f82c0414c25b2ba226f10284ca6afe",
 }
 
 # Match interface properties across IP revisions. Print VLNV for comparison.
