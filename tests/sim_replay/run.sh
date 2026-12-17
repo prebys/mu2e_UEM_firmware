@@ -1,5 +1,9 @@
 #!/bin/bash
 set -euo pipefail
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --rtl-only ) ]]; then
+    echo "usage: $0 [--rtl-only]" >&2
+    exit 2
+fi
 here=$(cd "$(dirname "$0")" && pwd)
 hdl="$here/../../vivado_project/src/hdl"
 work=$(mktemp -d "${TMPDIR:-/tmp}/uem-ram.XXXXXXXX")
@@ -15,9 +19,13 @@ with open('custom.txt','w') as output:
     for word, in struct.iter_unpack('<Q',image):
         print(f'{word:016x}', file=output)
 PY
-"$ghdl" -a --std=93 "$hdl"/{replay_presets,uem_replay_ram}.vhd
-"$ghdl" synth --std=93 --no-formal uem_replay_ram > mapped.vhd
-for source in "$hdl/uem_replay_ram.vhd" "$work/mapped.vhd"; do
+sources=("$hdl/uem_replay_ram.vhd")
+if [[ $# -eq 0 ]]; then
+    "$ghdl" -a --std=93 "$hdl"/{replay_presets,uem_replay_ram}.vhd
+    "$ghdl" synth --std=93 --no-formal uem_replay_ram > mapped.vhd
+    sources+=("$work/mapped.vhd")
+fi
+for source in "${sources[@]}"; do
     mkdir "$(basename "$source" .vhd)"
     cd "$(basename "$source" .vhd)"
     cp ../{custom,input}.txt .
@@ -35,4 +43,6 @@ for source in "$hdl/uem_replay_ram.vhd" "$work/mapped.vhd"; do
     python3 -IB "$here/check.py"
     cd ..
 done
-cmp mapped/observed.txt uem_replay_ram/observed.txt
+if [[ $# -eq 0 ]]; then
+    cmp mapped/observed.txt uem_replay_ram/observed.txt
+fi

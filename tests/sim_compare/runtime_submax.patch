@@ -1,0 +1,31 @@
+--- event_tb.vhd
++++ runtime/event_tb.vhd
+@@ -7,4 +7,5 @@
+ architecture sim of event_tb is
+   signal clk, rst, trig, busy, req, ack, raw_req, wr, done, ow, strobe : std_logic := '0';
++  signal configured_max : std_logic_vector(31 downto 0) := (others => '0');
+   signal din, dout : std_logic_vector(31 downto 0);
+ begin
+@@ -12,5 +13,5 @@
+   dut : entity work.event_module port map (
+     rst => rst, clk => clk, intrig => trig, inevntrig => x"12123434",
+-    inevn_submax => std_logic_vector(to_unsigned(submax,32)), inbusy => '0', outreq1 => raw_req,
++    inevn_submax => configured_max, inbusy => '0', outreq1 => raw_req,
+     datain1 => x"feedabcd", inwr1 => '1', done1 => '0',
+     outreq2 => req, datain2 => din, done2 => done, inwr2 => wr,
+@@ -26,4 +27,9 @@
+     rst <= '1';
+     wait until falling_edge(clk);
++    assert configured_max = x"00000000" severity failure;
++    configured_max <= std_logic_vector(to_unsigned(submax, 32));
++    wait until falling_edge(clk);
++    assert configured_max = x"00000001" severity failure;
++    report "TESTBENCH submax=1 settled during reset";
+     rst <= '0';
+     wait until falling_edge(clk);
+@@ -61,4 +67,5 @@
+     wait until falling_edge(clk);
+     assert busy = '0' and ack = '0' report "event did not return to idle" severity failure;
++    report "SCOREBOARD finished";
+     std.env.finish;
+   end process;

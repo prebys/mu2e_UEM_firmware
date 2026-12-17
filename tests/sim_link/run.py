@@ -25,7 +25,7 @@ from sim_timing.format_check import adc_groups, record
 from sim_udp.verify import check_frames
 
 
-def compile_design(out, simulator, recycled=False, replay=False):
+def compile_design(out, simulator, recycled=False, observe_fifo=False, replay=False):
     exe = os.environ.get(simulator.upper(), simulator)
     print(command([exe, "--version"], "version.log").splitlines()[0], flush=True)
     if simulator == "ghdl":
@@ -39,7 +39,9 @@ def compile_design(out, simulator, recycled=False, replay=False):
         simulate = [exe, *opts, f"--work=work:{out / 'work'}", "--ieee-warnings=off-at-0", "-e"]
         run = ["link_tb", "-r", "--exit-severity=error", "link_tb"]
 
-    models = HERE.parent / "sim_udp/fifo_models.vhd"
+    models = [HERE.parent / "sim_udp/fifo_models.vhd"]
+    if observe_fifo:
+        models.append(HERE / "fifo_observer.vhd")
     readers = [HDL / "recycled_peak.vhd", HDL / "recycled_area_fifo.vhd",
                HDL / "peakfinding.vhd", HDL / "peakdata_stream.vhd"]
 
@@ -53,7 +55,7 @@ def compile_design(out, simulator, recycled=False, replay=False):
     units = [*UNITS, "iobus_interface", "fmc228", "adc_spi", "lmk_spi", "hmc_spi",
              "uem_acquisition_settings", "replay_presets", "uem_replay_ram", "sumarea_module"]
     analyze_lib("hep337dev", [*(HDL / (u + ".vhd") for u in units),
-                             HERE / "jesd_model.vhd", models, *readers, HDL / "fmc228_interface.vhd"])
+                             HERE / "jesd_model.vhd", *models, *readers, HDL / "fmc228_interface.vhd"])
     command([*analyze, HERE / "link_tb.vhd"], "bench.log")
     return lambda phase, raw4=False, inject=False: [*simulate, f"-gphase_ps={phase}",
                                       f"-graw4_test={str(raw4).lower()}",
@@ -81,23 +83,33 @@ def packet(number, sub, nsub, raw, channels):
     return struct.pack(f"<{len(words)}I", *words)
 
 
-def pulse_record(pulse, start, recycled):
-    if recycled:
+def pulse_record(pulse, start, recycled, pipelined=False):
+    if pipelined:
+        # v29.12 pipelined_v2_timing/link.sh oracle. Each isolated pulse
+        # has two preceding and seven following quartets around its minimum.
         samples = [x for row in pulse for x in row]
-        offset,lane = divmod(samples.index(min(samples)),4)
+        offset, lane = divmod(samples.index(min(samples)), 4)
         assert 0 <= offset <= 2
-        start_padding = (2-offset)*4
-        window = [32]*start_padding + samples + [32]*(40-start_padding-len(samples))
-        assert len(window)==40
-        tick = start+offset+2
-        return record(lane,min(samples),sum(window),sum(window[:9+lane]),
-                      tick,tick-2,tick+8)
+        padding = (2 - offset) * 4
+        window = [32] * padding + samples + [32] * (40 - padding - len(samples))
+        assert len(window) == 40
+        tick = start + offset + 2
+        return record(lane, min(samples), sum(window), sum(window[:9 + lane]),
+                      tick, tick - 2, tick + 8)
+    if recycled:
+        # Threshold -500. Sample 5 opens the window two words before
+        # this fixture. The last four samples confirm release at 12.
+        samples = [32, 32] + [x for row in pulse[:3] for x in row]
+        i = samples.index(min(samples))
+        offset, lane = divmod(i - 2, 4)
+        return record(lane, samples[i], sum(samples), sum(samples[:i + 1]),
+                      start + offset + 2, start + 1, start + 5)
     tick = start + 5
     full = sum(pulse[2])
     return record(3, pulse[3][3], full, full, tick, tick - 1, tick)
 
 
-def expected(recycled=False):
+def expected(recycled=False, pipelined=False):
     # Five equal ADC3 pulses spaced by 32 ADC clocks. Vary the quota, raw
     # enable and first tick across gates, retaining continuous event IDs.
     pulse = [row[3] for row in adc_groups()[18:22]]
@@ -106,7 +118,7 @@ def expected(recycled=False):
     for i in range(5):
         start = 18 + 32 * i
         waveform[start:start + 4] = pulse
-        records.append(pulse_record(pulse, start, recycled))
+        records.append(pulse_record(pulse, start, recycled, pipelined))
     number = 0
     for quota, groups, first in [(1, 192, 0), (2, 0, 0), (50, 192, 8), (50, 192, 8)]:
         for sub in range(5):
@@ -121,7 +133,7 @@ def expected(recycled=False):
             yield packet(number, sub, 5, raw, [[], [], [], peaks])
 
 
-def expected_fe(recycled=False):
+def expected_fe(recycled=False, pipelined=False):
     def window(first, count, single=None):
         if single is None:
             raw = [0x52415734, count << 16 | 15, first]
@@ -143,7 +155,7 @@ def expected_fe(recycled=False):
     for ch in range(4):
         for i in range(25):
             start = 160 + 4 * ch + 32 * i
-            peaks[ch].append(pulse_record(pulse, start, recycled))
+            peaks[ch].append(pulse_record(pulse, start, recycled, pipelined))
     empty = [()] * 4
     yield packet(1, 0, 1, window(0, 128), peaks)
     yield packet(2, 0, 2, window(2, 3), empty)
@@ -218,12 +230,13 @@ def replay_packets():
         yield packet(index, 0, 1, raw, [[], [], [], heights + areas])
 
 
-def run_phase(out, phase, simulate, raw4=False, recycled=False, inject=False):
+def run_phase(out, phase, simulate, raw4=False, recycled=False, pipelined=False, inject=False):
     work = out / (f"replay-{phase}" if inject else f"raw4-{phase}" if raw4 else f"phase-{phase}")
     work.mkdir()
     os.chdir(work)
     print(work.name, "GMII phase", phase, "ps", flush=True)
-    packets = list(replay_packets() if inject else expected_fe(recycled) if raw4 else expected(recycled))
+    oracle = expected_fe if raw4 else expected
+    packets = list(replay_packets() if inject else oracle(recycled, pipelined))
     text = command(simulate(phase, raw4, inject), "sim.log")
     assert text.count("PASS ") == 3
     # The first four unfilled sample comparisons precede the first reset.
@@ -258,26 +271,36 @@ def main():
         raise RuntimeError("Run without Python assertion optimization")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--simulator", choices=["ghdl", "nvc"], default="ghdl")
-    parser.add_argument("--recycled-v2", action="store_true", help="exercise Recycled v2 on all channels")
-    parser.add_argument("--sample-replay", action="store_true", help="include programmable input-4 replay with pipelined v2")
+    detector = parser.add_mutually_exclusive_group()
+    detector.add_argument("--recycled-v2", action="store_true", help="exercise the earlier Recycled v2 detector")
+    detector.add_argument("--pipelined-v2", action="store_true", help="exercise the v29.12 pipelined detector")
+    parser.add_argument("--sample-replay", action="store_true", help="exercise input-4 replay and pipelined v2")
+    parser.add_argument("--observe-fifo", action="store_true", help="trace FIFO pins for the reset checker")
     parser.add_argument("--phase-ps", type=int, choices=range(500, 8000, 1000),
-                        help="run just one GMII phase in both trigger modes")
+                        action="append", help="select GMII phase(s) in both trigger modes, repeatable")
     parser.add_argument("out", nargs="?", type=Path, help="new directory for source adapters, logs and wire captures")
     args = parser.parse_args()
+    if args.sample_replay and args.recycled_v2:
+        parser.error("--sample-replay requires the pipelined detector")
+    pipelined = args.pipelined_v2 or args.sample_replay
+    if args.observe_fifo and (not pipelined or args.simulator != "ghdl"):
+        parser.error("--observe-fifo requires --pipelined-v2 and GHDL")
     out = args.out.resolve() if args.out else Path(tempfile.mkdtemp(prefix="uem-link-"))
     if args.out:
         out.mkdir()
     print("Link simulation output in", out, flush=True)
     os.chdir(out)
-    recycled = args.recycled_v2 or args.sample_replay
-    simulate = compile_design(out, args.simulator, recycled, args.sample_replay)
-    phases = [args.phase_ps] if args.phase_ps else range(500, 8000, 1000)
+    simulate = compile_design(out, args.simulator, args.recycled_v2 or pipelined, args.observe_fifo, args.sample_replay)
+    phases = args.phase_ps or range(500, 8000, 1000)
     runs = []
     modes = [(False, True)] if args.sample_replay else []
     for raw4, inject in modes + [(False, False), (True, False)]:
-        mode_runs = [run_phase(out, phase, simulate, raw4, recycled, inject) for phase in phases]
+        mode_runs = [run_phase(out, phase, simulate, raw4, args.recycled_v2, pipelined, inject)
+                     for phase in phases]
         assert len({row["wire_sha256"] for row in mode_runs}) == 1
         runs.extend(mode_runs)
+    if args.sample_replay:
+        print("PASS seven replay and bypass frames per GMII phase")
     (out / "results.json").write_text(json.dumps(runs, indent=2) + "\n")
     print("PASS IO bus, external and FE triggers, four-channel peaks, RAW1, RAW4, GMII and stop")
 

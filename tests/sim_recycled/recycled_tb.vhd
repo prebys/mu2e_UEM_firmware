@@ -4,7 +4,9 @@ use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 use std.textio.all;
 
-entity recycled_tb is end entity;
+entity recycled_tb is
+  generic (phase_ps : natural := 4000; rearm_ticks : natural := 0);
+end entity;
 architecture test of recycled_tb is
   signal adc_clk, read_clk, gate, request, clear : std_logic := '0';
   signal reset : std_logic := '1';
@@ -13,7 +15,14 @@ architecture test of recycled_tb is
   signal threshold, height_quota, area_quota, data : std_logic_vector(31 downto 0);
 begin
   adc_clk <= not adc_clk after 2 ns;
-  read_clk <= not read_clk after 4 ns;
+  process
+  begin
+    wait for phase_ps * 1 ps;
+    loop
+      read_clk <= '1'; wait for 4 ns;
+      read_clk <= '0'; wait for 4 ns;
+    end loop;
+  end process;
   dut : entity work.peakfinding
     generic map (use_recycled_v2 => true)
     port map (
@@ -31,6 +40,7 @@ begin
     variable row, packet : line;
     variable quartet : std_logic_vector(63 downto 0);
     variable groups, level, quota, abort_gate : integer;
+    variable header_cycle : natural;
   begin
     wait for 40 ns;
     wait until falling_edge(adc_clk);
@@ -44,6 +54,14 @@ begin
       threshold <= std_logic_vector(to_signed(level, 32));
       height_quota <= std_logic_vector(to_unsigned(2*quota-1, 32));
       area_quota <= std_logic_vector(to_unsigned(6*quota-1, 32));
+      if rearm_ticks > 0 then
+        -- Synthetic recovery. Both inputs change on falling ADC edges.
+        -- Start sampling exactly rearm_ticks after clear releases.
+        clear <= '1';
+        wait for 32 ns;
+        clear <= '0';
+        wait for rearm_ticks * 4 ns;
+      end if;
       for i in 1 to groups loop
         gate <= '1';
         readline(stimulus, row);
@@ -57,13 +75,29 @@ begin
         wait for 16 ns;
         clear <= '0';
       end if;
-      -- Let the final cut and FIFO writes retire before requesting data.
+      -- Keep the original early, one-clock request. It may now arrive
+      -- while the detector tail or FIFO guard is still outstanding.
       wait for 64 ns;
       wait until falling_edge(read_clk);
       request <= '1';
-      for cycle in 1 to 8*quota+32 loop
+      header_cycle := 0;
+      -- Allow up to 40 clocks to the header for rapid rearm plus the
+      -- 272 ns injected FULL stall. Bound packet service separately.
+      for cycle in 1 to 40 loop
         wait until falling_edge(read_clk);
         request <= '0';
+        if valid = '1' then
+          header_cycle := cycle;
+          hwrite(packet, data);
+          exit;
+        end if;
+        assert done /= '1' report "done before header" severity failure;
+      end loop;
+      assert header_cycle > 0 report "lost request or stalled FIFO recovery" severity failure;
+      report "HEADER_CYCLE " & integer'image(header_cycle);
+      -- Preserve the original bound after the two request/header clocks.
+      for cycle in 3 to 8*quota+32 loop
+        wait until falling_edge(read_clk);
         if valid = '1' then hwrite(packet, data); end if;
         exit when done = '1';
       end loop;

@@ -33,6 +33,12 @@ architecture pipeline of recycled_peak is
   signal threshold_q : word := -100;
   signal release_q : limit := -60;
   signal was_valid, restart : std_logic := '0';
+  -- PG057 pp. 127, 129: 3 slow clocks high, 6 low. Each 8 ns GMII
+  -- period spans two ADC ticks. These counts assume 250/125 MHz.
+  constant reset_ticks : positive := 6;
+  constant gap_ticks : positive := 12;
+  signal reset_left : natural range 0 to gap_ticks-1 := 0;
+  signal fifo_rst_q, reset_pending : std_logic := '0';
   signal valid : std_logic_vector(1 to 11) := (others=>'0');
   signal h : blocks(1 to 11) := (others=>(others=>64));
   signal marks : flags := "0000";
@@ -86,11 +92,42 @@ architecture pipeline of recycled_peak is
   end function;
 begin
   restart <= rst or clear_fifo or (inwr and not was_valid);
+  -- Gate tick 0 captures the first quartet AND requests a FIFO reset.
+  -- Stretch only the FIFO pins, never restart or inwr. The detector must
+  -- keep filling its pipeline, with the original gate-relative timestamps.
+  -- rst also includes the trigger's pre-gate reset, so it must not request
+  -- a second FIFO pulse. clear_fifo covers startup, zero gates and recovery.
+  fifo_reset <= fifo_rst_q;
+  process(clk)
+    variable request : std_logic;
+  begin
+    if rising_edge(clk) then
+      request := clear_fifo or (inwr and not was_valid);
+      if fifo_rst_q='1' then
+        -- Keep a long software clear asserted until the source releases it.
+        if reset_left > 0 then
+          reset_left <= reset_left - 1;
+        elsif request='0' then
+          fifo_rst_q <= '0';
+          reset_left <= gap_ticks - 1;
+        end if;
+      elsif reset_left > 0 then
+        -- A rapid rearm can arrive before 48 ns have elapsed. Defer
+        -- only the FIFO request, never the first incoming ADC sample.
+        reset_left <= reset_left - 1;
+        reset_pending <= reset_pending or request;
+      elsif request='1' or reset_pending='1' then
+        fifo_rst_q <= '1';
+        reset_left <= reset_ticks - 1;
+        reset_pending <= '0';
+      end if;
+    end if;
+  end process;
+
   process(clk)
   begin
     if rising_edge(clk) then
       was_valid <= inwr;
-      fifo_reset <= clear_fifo or (inwr and not was_valid);
       if inwr='1' and was_valid='0' then
         threshold_q <= to_integer(signed(threshold));
         release_q <= to_integer(signed(threshold))+40;
@@ -235,6 +272,10 @@ begin
       for k in 0 to 3 loop
         if accept(k)='1' and restart='0' then
           hit<='1';
+          -- First height at tick 22, even with deferred reset ending as
+          -- late as tick 17. peakfinding queues this pulse during recovery.
+          -- Do not move it into reset or shorten the warm-up without
+          -- rerunning tests/sim_recycled/overlap.py on all four lanes.
           height_valid<='1';
           height_word<="01" & std_logic_vector(to_unsigned(k,2)) &
             std_logic_vector(raw_tick(27 downto 0)) & x"000" &
@@ -282,6 +323,9 @@ begin
         active<='1';
       else
         if active='1' then
+          -- The clipped boundary area appears at tick 28. The serializer
+          -- queues its first beat at tick 29. Keep the reader tail bound
+          -- in peakfinding in sync with changes to this final cut.
           area_valid<='1';
           area_frame<=x"1111" & std_logic_vector(to_signed(lowest,16)) &
             std_logic_vector(running) & std_logic_vector(partial) &

@@ -2,6 +2,18 @@ This repository documents the Xilinx Vivado project required to run the FPGA in 
 
 For the March 2026 ghost-bunch results and downloadable paper figures, see [Mu2e ghost bunches at IPAC 2026](documentation_texts/ipac2026/README.md).
 
+## Offline firmware checks
+
+For the historical firmware comparison and build records, see the [reference suite](tests/baseline/README.md) and [bitfile checksums](bitfiles/checksums.json). For the current FIFO, trigger, packet and sample replay simulations, use the [candidate regression](migration/vivado-2025.2/README.md#candidate-regression).
+
+With Python 3.10+, Git, Bash and GHDL on the path, run the following from the repository root. Choose a new output directory outside the checkout.
+
+```sh
+python3 migration/vivado-2025.2/regression.py offline /var/tmp/uem-regression
+```
+
+Check the exit status and `results.json`. The offline suite exercises the experimental v29.14 replay path in simulation. Replay is disabled by default. Deployment requires separate vendor build and hardware checks.
+
 For help installing ROOT and Vivado on AlmaLinux, see [this page](documentation_texts/software_installation_tips.md).
 
 The original state of this repository as it was left by Minh on the UEM computer before the recompiling and reformatting can be found in the [original-minh branch](https://github.com/prebys/mu2e_UEM_firmware/tree/original-minh). 
