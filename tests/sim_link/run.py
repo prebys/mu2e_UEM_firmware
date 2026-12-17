@@ -8,21 +8,24 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import struct
 import sys
 import tempfile
+import zlib
+from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 HDL = HERE.parents[1] / "vivado_project/src/hdl"
 sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE.parents[1] / "code"))
+from sample_replay import image_words
 from sim_stream.run import UNITS, check_warnings, command
 from sim_timing.format_check import adc_groups, record
 from sim_udp.verify import check_frames
 
 
-def compile_design(out, simulator, recycled=False):
+def compile_design(out, simulator, recycled=False, replay=False):
     exe = os.environ.get(simulator.upper(), simulator)
     print(command([exe, "--version"], "version.log").splitlines()[0], flush=True)
     if simulator == "ghdl":
@@ -48,13 +51,15 @@ def compile_design(out, simulator, recycled=False):
     analyze_lib("unisim", [HERE.parent / "sim_trigger/clock_model.vhd"])
     analyze_lib("common", [HDL / "TextUtil.vhd"])
     units = [*UNITS, "iobus_interface", "fmc228", "adc_spi", "lmk_spi", "hmc_spi",
-             "uem_acquisition_settings", "sumarea_module"]
+             "uem_acquisition_settings", "replay_presets", "uem_replay_ram", "sumarea_module"]
     analyze_lib("hep337dev", [*(HDL / (u + ".vhd") for u in units),
                              HERE / "jesd_model.vhd", models, *readers, HDL / "fmc228_interface.vhd"])
     command([*analyze, HERE / "link_tb.vhd"], "bench.log")
-    return lambda phase, raw4=False: [*simulate, f"-gphase_ps={phase}",
+    return lambda phase, raw4=False, inject=False: [*simulate, f"-gphase_ps={phase}",
                                       f"-graw4_test={str(raw4).lower()}",
-                                      f"-guse_recycled_v2={str(recycled).lower()}", *run]
+                                      f"-guse_recycled_v2={str(recycled).lower()}",
+                                      f"-guse_sample_replay={str(replay).lower()}",
+                                      f"-greplay_test={str(inject).lower()}", *run]
 
 
 def packet(number, sub, nsub, raw, channels):
@@ -78,13 +83,15 @@ def packet(number, sub, nsub, raw, channels):
 
 def pulse_record(pulse, start, recycled):
     if recycled:
-        # Threshold -500. Sample 5 opens the window two words before
-        # this fixture. The last four samples confirm release at 12.
-        samples = [32, 32] + [x for row in pulse[:3] for x in row]
-        i = samples.index(min(samples))
-        offset, lane = divmod(i - 2, 4)
-        return record(lane, samples[i], sum(samples), sum(samples[:i + 1]),
-                      start + offset + 2, start + 1, start + 5)
+        samples = [x for row in pulse for x in row]
+        offset,lane = divmod(samples.index(min(samples)),4)
+        assert 0 <= offset <= 2
+        start_padding = (2-offset)*4
+        window = [32]*start_padding + samples + [32]*(40-start_padding-len(samples))
+        assert len(window)==40
+        tick = start+offset+2
+        return record(lane,min(samples),sum(window),sum(window[:9+lane]),
+                      tick,tick-2,tick+8)
     tick = start + 5
     full = sum(pulse[2])
     return record(3, pulse[3][3], full, full, tick, tick - 1, tick)
@@ -145,19 +152,84 @@ def expected_fe(recycled=False):
     yield packet(5, 0, 1, window(0, 3, single=2), empty)
 
 
-def run_phase(out, phase, simulate, raw4=False, recycled=False):
-    work = out / (f"raw4-{phase}" if raw4 else f"phase-{phase}")
+def replay_packets():
+    """Rebuild all four RAW4 channels independently of the VHDL test source."""
+    fixtures = HERE.parent / "sim_replay"
+    adc = [int(x) for x in (fixtures / "input.txt").read_text().split()]
+    patterns = [adc[i : i + 512] for i in range(0, 2048, 512)]
+    reference = json.loads((fixtures / "expected.json").read_text())
+    for samples, ref in zip(patterns, reference, strict=True):
+        assert hashlib.sha256(struct.pack("<512h", *samples)).hexdigest() == ref["hash"]
+
+    # An independent upload has a tied minimum split across a quartet boundary.
+    custom = [16 + i % 29 for i in range(512)]
+    custom[68:76] = [-600, -900, -1300, -1901, -1901, -1400, -1000, -600]
+    patterns.extend([custom, None])
+    reference.extend(
+        [
+            {
+                "heights": [(71, -1901, None)],
+                "areas": [(60, 100, 71, -1901, sum(custom[60:100]), sum(custom[60:72]), None)],
+            },
+            {"heights": [], "areas": []},
+        ]
+    )
+    blob = struct.pack("<512h", *custom)
+    with Path("upload.hex").open("w") as f:
+        for address, half in image_words(blob):
+            print(f"{address:08x} {half:08x}", file=f)
+        print(f"{zlib.crc32(blob):08x}", file=f)
+
+    for index, (pattern, ref) in enumerate(zip(patterns, reference, strict=True), 1):
+        raw = [0x52415734, 128 << 16 | 15, 0]
+        for ch in range(4):
+            samples = [
+                256 * ((8 + t % 8) * (2 * ch + 1)) + 64 * ch - 384 + 16 * lane
+                for t in range(128)
+                for lane in range(4)
+            ]
+            if ch == 3 and pattern is not None:
+                samples = pattern
+            raw.extend(struct.unpack("<256I", struct.pack("<512h", *samples)))
+        raw.append(0xFEFEFEFE)
+        heights = [
+            ([0x40000000 | (pos % 4) << 28 | (pos // 4 + 2), val & 0xFFFF], [])
+            for pos, val, _ in ref["heights"]
+        ]
+        areas = [
+            (
+                [],
+                [
+                    0x11110000 | (val & 0xFFFF),
+                    full & 0xFFFFFFFF,
+                    part & 0xFFFFFFFF,
+                    low // 4 + 2,
+                    start // 4 + 2,
+                    stop // 4 + 2,
+                ],
+            )
+            for start, stop, low, val, full, part, _ in ref["areas"]
+        ]
+        yield packet(index, 0, 1, raw, [[], [], [], heights + areas])
+
+
+def run_phase(out, phase, simulate, raw4=False, recycled=False, inject=False):
+    work = out / (f"replay-{phase}" if inject else f"raw4-{phase}" if raw4 else f"phase-{phase}")
     work.mkdir()
     os.chdir(work)
     print(work.name, "GMII phase", phase, "ps", flush=True)
-    text = command(simulate(phase, raw4), "sim.log")
+    packets = list(replay_packets() if inject else expected_fe(recycled) if raw4 else expected(recycled))
+    text = command(simulate(phase, raw4, inject), "sim.log")
     assert text.count("PASS ") == 3
     # The first four unfilled sample comparisons precede the first reset.
-    check_warnings("\n".join(
-        line for line in text.splitlines()
-        if not ('NUMERIC_STD."<="' in line and re.search(r"(?:@| )(?:2|6|10|14)ns[+:]", line))
-    ))
-    check_frames(list(expected_fe(recycled) if raw4 else expected(recycled)), 0, text)
+    check_warnings(
+        "\n".join(
+            line
+            for line in text.splitlines()
+            if not ('NUMERIC_STD."<="' in line and re.search(r"(?:@| )(?:2|6|10|14)ns[+:]", line))
+        )
+    )
+    check_frames(packets, 0, text)
     wire = Path("wire.hex").read_text()
     rows = wire.splitlines()
     for row in rows:
@@ -167,8 +239,13 @@ def run_phase(out, phase, simulate, raw4=False, recycled=False):
     if raw4:
         # Keep one verified little-endian UDP payload for downstream decoders.
         Path("raw4.bin").write_bytes(bytes.fromhex(rows[0])[50:-4])
-    return dict(phase_ps=phase, raw4=raw4, frames=len(rows),
-                wire_sha256=hashlib.sha256(wire.encode()).hexdigest())
+    return {
+        "phase_ps": phase,
+        "raw4": raw4 or inject,
+        "replay": inject,
+        "frames": len(rows),
+        "wire_sha256": hashlib.sha256(wire.encode()).hexdigest(),
+    }
 
 
 def main():
@@ -177,6 +254,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--simulator", choices=["ghdl", "nvc"], default="ghdl")
     parser.add_argument("--recycled-v2", action="store_true", help="exercise Recycled v2 on all channels")
+    parser.add_argument("--sample-replay", action="store_true", help="include programmable input-4 replay with pipelined v2")
     parser.add_argument("--phase-ps", type=int, choices=range(500, 8000, 1000),
                         help="run just one GMII phase in both trigger modes")
     parser.add_argument("out", nargs="?", type=Path, help="new directory for source adapters, logs and wire captures")
@@ -186,11 +264,13 @@ def main():
         out.mkdir()
     print("Link simulation output in", out, flush=True)
     os.chdir(out)
-    simulate = compile_design(out, args.simulator, args.recycled_v2)
+    recycled = args.recycled_v2 or args.sample_replay
+    simulate = compile_design(out, args.simulator, recycled, args.sample_replay)
     phases = [args.phase_ps] if args.phase_ps else range(500, 8000, 1000)
     runs = []
-    for raw4 in (False, True):
-        mode_runs = [run_phase(out, phase, simulate, raw4, args.recycled_v2) for phase in phases]
+    modes = [(False, True)] if args.sample_replay else []
+    for raw4, inject in modes + [(False, False), (True, False)]:
+        mode_runs = [run_phase(out, phase, simulate, raw4, recycled, inject) for phase in phases]
         assert len({row["wire_sha256"] for row in mode_runs}) == 1
         runs.extend(mode_runs)
     (out / "results.json").write_text(json.dumps(runs, indent=2) + "\n")
