@@ -1,6 +1,9 @@
 #!/usr/bin python3
 import logging
 import struct
+from collections import Counter
+from contextlib import contextmanager
+from threading import get_ident
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Optional, Union
@@ -27,6 +30,31 @@ PARSE_PEAK_AREA_LOGGER.setLevel(logging.INFO)
 EVENT_LOGGER.setLevel(logging.INFO)
 SUBEVENT_LOGGER.setLevel(logging.INFO)
 CHANNELDATA_LOGGER.setLevel(logging.INFO)
+
+
+@contextmanager
+def record_decoder_warnings(log=None):
+    """Count warnings from the UEM decoder on this thread and optionally copy them to a run log."""
+    counts = Counter()
+    owner = get_ident()
+    loggers = (DECODE_PEAK_AREA_LOGGER, PARSE_PEAK_AREA_LOGGER, EVENT_LOGGER, SUBEVENT_LOGGER, CHANNELDATA_LOGGER)
+    handler = logging.StreamHandler(log)
+    handler.setLevel(logging.WARNING)
+
+    def record_warning(record):
+        if record.thread != owner:
+            return False
+        counts[record.name] += 1
+        return log is not None
+
+    handler.addFilter(record_warning)
+    try:
+        for logger in loggers:
+            logger.addHandler(handler)
+        yield counts
+    finally:
+        for logger in loggers:
+            logger.removeHandler(handler)
 
 
 class AbortPeak(Exception):
@@ -282,9 +310,10 @@ def _decode_peak_area(hex_word: Union[str, bytes],
     | Bits field       | Bits     | Meaning                                                      |
     +------------------+----------+--------------------------------------------------------------+
     | 16-bit x"1111"   | 16 bits  | 16-bit word shows the maximum peak in the pulse.             |
-    |           32 bits           | 32-bit word shows the area value from the beginning of the   |
-    |                  |          | pulse to the maximum peak in the pulse.                      |
-    |           32 bits           | 32-bit word shows the total area value of the pulse.         |
+    |           32 bits           | 32-bit signed word shows the full-window pulse integral      |
+    |                  |          | (`sum_pulse` in the HDL).                                    |
+    |           32 bits           | 32-bit signed word shows the partial begin-to-peak integral  |
+    |                  |          | (`sum0` in the HDL).                                         |
     | 4-bit x"0"       | 28 bits  | 28-bit word shows the time from the trigger to the maximum   |
     |                  |          | peak in the pulse.                                           |
     | 4-bit x"0"       | 28 bits  | 28-bit word shows the time from the trigger to the beginning |
@@ -393,7 +422,7 @@ def _parse_peak_height_channel(channel: "ChannelData", block: bytes) -> list["Pe
 
 
 def _parse_peak_area_channel(channel: "ChannelData", block: bytes) -> list["PeakArea"]:
-    """Strip headers/trailer, convert packets to Events, flatten 5-word peak_area_data."""
+    """Strip headers/trailer and decode six-word peak-area records."""
     # cece = peak height end
     # dddd_dddd = peak area header
     # dede_dede = peak area end
@@ -404,10 +433,9 @@ def _parse_peak_area_channel(channel: "ChannelData", block: bytes) -> list["Peak
     payload = _extract_payload_between_markers(block, PEAK_AREA_START, PEAK_AREA_END)
     if not payload:
         return []
-    try:
-        assert len(payload) % 24 == 0, f"{channel}: Area payload length {len(payload)} is not a multiple of 24."
-    except AssertionError as e:
-        print(e)
+    if len(payload) % 24:
+        logger.warning("%s: area payload length %d is not a multiple of 24; skipping this channel's area payload",
+                       channel, len(payload))
         return out
 
     chunks = list(chunk(payload, size=24))
@@ -616,12 +644,67 @@ class RawData:
 @dataclass(slots=True)
 class PeakArea:
     channel: ChannelData
-    max_peak: int
-    area_begin_to_max: int
-    area_total: int
+    max_peak_raw: int
+    full_integral_raw: int
+    partial_integral_raw: int
     time_trig_to_max: int
     time_trig_to_begin: int
     time_trig_to_end: int
+
+    STATUS_VALID = 0
+    STATUS_ZERO_INTEGRAL = 1
+    STATUS_INVALID_TIMING = 2
+
+    @property
+    def max_peak(self) -> int:
+        """Compatibility alias for the packed 16-bit peak word."""
+        return self.max_peak_raw
+
+    @property
+    def area_begin_to_max(self) -> int:
+        """Compatibility alias for the raw partial-integral word."""
+        return self.partial_integral_raw
+
+    @property
+    def area_total(self) -> int:
+        """Compatibility alias for the raw full-integral word."""
+        return self.full_integral_raw
+
+    @property
+    def max_peak_adc(self) -> int:
+        """Decode the signed 12-bit ADC value packed in bits 15:4."""
+        return signed((self.max_peak_raw & 0xFFF0) >> 4, 12)
+
+    @property
+    def full_integral(self) -> int:
+        """Full-window signed ADC-sample integral emitted as area word 2."""
+        return signed(self.full_integral_raw, 32)
+
+    @property
+    def partial_integral(self) -> int:
+        """Signed begin-to-peak integral emitted as area word 3."""
+        return signed(self.partial_integral_raw, 32)
+
+    @property
+    def timing_valid(self) -> bool:
+        return self.time_trig_to_begin <= self.time_trig_to_max <= self.time_trig_to_end
+
+    @property
+    def has_integral(self) -> bool:
+        return self.full_integral != 0
+
+    @property
+    def status_code(self) -> int:
+        status = self.STATUS_VALID
+        if not self.has_integral:
+            status |= self.STATUS_ZERO_INTEGRAL
+        if not self.timing_valid:
+            status |= self.STATUS_INVALID_TIMING
+        return status
+
+    @property
+    def is_charge_parent(self) -> bool:
+        return self.status_code == self.STATUS_VALID
 
     @property
     def peak_width(self) -> Optional[int]:
@@ -633,8 +716,8 @@ class PeakArea:
 
     @property
     def peak_area(self) -> Optional[int]:
-        """Calculate peak area as total area - area from begin to max."""
-        return self.area_total
+        """Return the corrected signed full-window integral."""
+        return self.full_integral
 
     @classmethod
     def from_ints(cls,
@@ -647,9 +730,9 @@ class PeakArea:
                   data6: int) -> "PeakArea":
         p = cls(
             channel=channel,
-            max_peak=data1,
-            area_begin_to_max=data2,
-            area_total=data3,
+            max_peak_raw=data1,
+            full_integral_raw=data2,
+            partial_integral_raw=data3,
             time_trig_to_max=data4,
             time_trig_to_begin=data5,
             time_trig_to_end=data6,
@@ -657,12 +740,13 @@ class PeakArea:
         return p
 
     def __repr__(self):
-        return (f"<PeakArea max_peak={self.max_peak}, "
-                f"area_begin_to_max={self.area_begin_to_max}, "
-                f"area_total={self.area_total}, "
+        return (f"<PeakArea max_peak_adc={self.max_peak_adc}, "
+                f"partial_integral={self.partial_integral}, "
+                f"full_integral={self.full_integral}, "
                 f"time_trig_to_max={self.time_trig_to_max}, "
                 f"time_trig_to_begin={self.time_trig_to_begin}, "
-                f"time_trig_to_end={self.time_trig_to_end}>")
+                f"time_trig_to_end={self.time_trig_to_end}, "
+                f"status_code={self.status_code}>")
 
 
 @dataclass(slots=True)

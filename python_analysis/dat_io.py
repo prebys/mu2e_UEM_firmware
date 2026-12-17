@@ -5,16 +5,20 @@ from datetime import datetime
 from python_analysis.hex_check_config import config
 
 
-def find_data_file(desired_file_path, to_use_index_increment: int = 0) -> str:
+def find_data_file(desired_file_path, to_use_index_increment: int = 0, *, use_cli_args=True) -> str:
     if 'ipykernel' in sys.argv[0]:
         args = sys.argv[3:]
     else:
         args = sys.argv
-    if len(args) > 1:
+    if use_cli_args and len(args) > 1:
         desired_file_path = args[1]
 
     if desired_file_path is None:
         desired_file_path = ""
+    if os.path.isabs(desired_file_path):
+        if not os.path.isfile(desired_file_path):
+            raise FileNotFoundError(desired_file_path)
+        return desired_file_path
     if desired_file_path.startswith("./"):
         desired_file_path = desired_file_path[2:]
 
@@ -44,23 +48,9 @@ def read_data_file(dir_name, file_name) -> tuple[bytes, datetime, list[str]]:
         raise ValueError(f"File at {data_file_path} is empty.")
 
     with open(data_file_path, "rb") as file:
-        for line in file:
-            if line.startswith(b"#"):
-                headers.append(line.decode().strip())
-            else:
-                break
-        binary_data = line + file.read()
+        while file.peek(1)[:1] == b"#":
+            headers.append(file.readline().decode().strip())
+        binary_data = file.read()
         file_creation_date = datetime.fromtimestamp(os.path.getctime(file.name))
-
-    if len(binary_data) % 4 != 0:
-        pattern = b'\xff\xff\xff\xff\x00\xff\xff\xff\xf4\xf3\xf2\xf1'
-        last_match = binary_data.rfind(pattern)
-        if last_match != -1:
-            cut_len = len(binary_data) - last_match
-            full_len = len(binary_data)
-            binary_data = binary_data[:last_match]
-            print(
-                f"⚠️⚠️ Truncated binary data to last valid event start at index {last_match}. "
-                f"Cut last {cut_len / full_len * 100:.2f}% of data. ⚠️⚠️")
 
     return binary_data, file_creation_date, headers

@@ -23,6 +23,14 @@ class Config:
     # v24: new peakfinding alg:
     # desired_file_path = "data_20250709_185455.dat"  # just testing raw data vs function generator in single channel
 
+    # v26
+    # desired_file_path = "data_20251222_103409.dat"
+
+    # v27.2, Feb 16: increase memory size of peak buffers to fix them dying early in events
+
+    # v27.4
+    # desired_file_path = "data_20260226_130620.dat"
+
     # desired_file_path: Optional[str] = "data_20250710_212356.dat"  # potential high intensity #1
 
     # set to "1" to use the newest file in the directory
@@ -56,7 +64,8 @@ class Config:
                                                           'event_number',
                                                           'sub_event_number',
                                                           'end_sub_event',
-                                                          'peak_area_data'])
+                                                          'peak_area_data',
+                                                          'peak_height_data'])
     # set to empty list [] to use the "show" attribute of the name_to_event dictionary
     
     # maximum number of logs to show

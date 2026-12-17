@@ -11,7 +11,8 @@ import pandas as pd
 from python_analysis.hex_check_config import config
 from python_analysis.dat_io import read_data_file, find_data_file
 from python_analysis.hex_check_classes import Event
-from python_analysis.event_utils import iter_event_bytes, split_logical_events_on_subevent_reset
+from python_analysis.event_utils import (iter_event_bytes, iter_event_bytes_by_subevent_reset,
+                                         split_logical_events_on_subevent_reset)
 
 file_path = os.path.dirname(os.path.realpath(__file__))
 os.chdir(file_path)
@@ -40,7 +41,7 @@ class HexCheck:
         self.file_name: str = find_data_file(config.desired_file_path, to_use_index_increment)  # Name of the data file
         self.full_hex_data, self.file_creation_date, self.headers = read_data_file(self.dir_name, self.file_name)  # Full byte payload and file creation date
         self.date_str = self.file_creation_date.strftime('%Y.%m.%d_%H.%M.%S')
-        self.folder_name = f"{self.date_str}_{self.file_name}"  # folder name inside /img directory
+        self.folder_name = f"{self.date_str}_{os.path.basename(self.file_name)}"  # folder name inside /img directory
         if not os.path.exists(f"img/{self.folder_name}"):
             os.makedirs(f"img/{self.folder_name}")
         # end commented if statement
@@ -73,32 +74,26 @@ class HexCheck:
                 print(f"Expected number of peak height events: {self.peak_height_event_count_header}")
 
 
-        number_of_printed_logs = 0
-        hex_reg = []
-        for marker in (b"\xff\xff\xff\xff", b"\xff\xff\xff\x11"):
-            start_idx = self.full_hex_data.find(marker)
-            if start_idx != -1:
-                if start_idx > 0:
-                    ignored_prefix = self.full_hex_data[:start_idx]
-                    print(f"Found {len(ignored_prefix)} bytes before first event marker, ignoring.")
-                self.full_hex_data = self.full_hex_data[start_idx:]
-                break
-                
-        # each event starts with timestamp header, like
-        # \n#TS event=123 epoch_us=1738141234567890 utc=2026-01-29T07:12:03Z\n
-        # "\n#TS " = 0a 23 54 53 20
-        # "Z\n" = 5a 0a
-        
         # Use the shared event iterator to find events in the hex string
         raw_events = list(iter_event_bytes(self.full_hex_data))
+        fallback_used = False
+        if not raw_events:
+            raw_events = list(iter_event_bytes_by_subevent_reset(self.full_hex_data))
+            fallback_used = bool(raw_events)
+            if fallback_used:
+                print("WARNING: Found 0 complete ff_ff_ff_ff -> fc_fc_fc_fc framed events. "
+                      "Falling back to grouping subevents by subevent-number resets.")
         events = []
         split_count = 0
         for raw_event in raw_events:
-            logical_events = split_logical_events_on_subevent_reset(raw_event)
+            logical_events = [raw_event] if fallback_used else split_logical_events_on_subevent_reset(raw_event)
             if len(logical_events) > 1:
                 split_count += len(logical_events) - 1
             events.extend(logical_events)
-        print(f"Found {len(raw_events)} regex-matched events in the file.")
+        if fallback_used:
+            print(f"Recovered {len(raw_events)} logical events from subevent-number resets.")
+        else:
+            print(f"Found {len(raw_events)} regex-matched events in the file.")
         if split_count:
             print(f"Split {split_count} additional logical events at subevent-number resets.")
         print(f"Processing {len(events)} logical events.")

@@ -1,18 +1,11 @@
-# tests/test_hex_check.py
 import unittest
-from python_analysis.hex_check_classes import *
+
+from python_analysis.event_utils import EVENT_END, EVENT_HEADER, SUBEVENT_END, SUBEVENT_START
+from python_analysis.hex_check_classes import Event, _decode_raw_data_word
+from python_analysis.hex_check_helpers import DoubleADCTuple, DoubleADCTupleWithCount, SingleADC, signed
 
 
 class TestHexCheck(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        """Initialize hex_check once for all tests, only if not already set."""
-        if "hex_check" not in hex_check_state:
-            from python_analysis.hex_check import HexCheck, name_to_event as name_to_evt
-            hex_check = HexCheck()
-            hex_check.get_event_types(name_to_evt)
-            hex_check_state["hex_check"] = hex_check
-
     def test_signed_12bit(self):
         self.assertEqual(signed(0x7FF, 12), 0x7FF)
         self.assertEqual(signed(0x800, 12), -0x800)
@@ -30,30 +23,25 @@ class TestHexCheck(unittest.TestCase):
             signed(0b11111111111111111111111, 12)
 
     def test_process_s12(self):
-        e = Event("f4f3f2f1", current_event_type=name_to_event["raw_data"])
-        self.assertEqual(e.process_hex_raw_data(mode='s12'), DoubleADCTupleWithCount(-193, -225, 36))
-
-        e2 = Event("78563412", current_event_type=name_to_event["raw_data"])
-        self.assertEqual(e2.process_hex_raw_data(mode='s12'), DoubleADCTupleWithCount(1383, 291, 72))
+        self.assertEqual(_decode_raw_data_word(bytes.fromhex("f4f3f2f1"), "s12"), DoubleADCTupleWithCount(-193, -225, 36))
+        self.assertEqual(_decode_raw_data_word(bytes.fromhex("78563412"), "s12"), DoubleADCTupleWithCount(1383, 291, 72))
 
     def test_process_s16(self):
-        e = Event("f4f3f2f1", current_event_type=name_to_event["raw_data"])
-        self.assertEqual(e.process_hex_raw_data(mode='s16'), DoubleADCTuple(-3084, -3598))
-
-        e2 = Event("78563412", current_event_type=name_to_event["raw_data"])
-        self.assertEqual(e2.process_hex_raw_data(mode='s16'), DoubleADCTuple(22136, 4660))
+        self.assertEqual(_decode_raw_data_word(bytes.fromhex("f4f3f2f1"), "s16"), DoubleADCTuple(-3084, -3598))
+        self.assertEqual(_decode_raw_data_word(bytes.fromhex("78563412"), "s16"), DoubleADCTuple(22136, 4660))
 
     def test_process_s32(self):
-        e = Event("f4f3f2f1", current_event_type=name_to_event["raw_data"])
-        self.assertEqual(e.process_hex_raw_data(mode='s32'), SingleADC(-235736076))
-
-        e2 = Event("78563412", current_event_type=name_to_event["raw_data"])
-        self.assertEqual(e2.process_hex_raw_data(mode='s32'), SingleADC(305419896))
+        self.assertEqual(_decode_raw_data_word(bytes.fromhex("f4f3f2f1"), "s32"), SingleADC(-235736076))
+        self.assertEqual(_decode_raw_data_word(bytes.fromhex("78563412"), "s32"), SingleADC(305419896))
 
     def test_event_data(self):
-        self.assertEqual(Event("01000000", current_event_type=name_to_event["event_number_evn"]).data, 1)
-        self.assertEqual(Event("ff0f0000", current_event_type=name_to_event["event_number_evn"]).data, 4095)
-        self.assertEqual(Event("ffffffff", current_event_type=name_to_event["event_number_evn"]).data, 4294967295)
+        empty_channels = b"".join(bytes((0xee, 0xee, index, 0xee)) + bytes.fromhex("bbbbbbbb ecececec")
+                                  for index in (3, 2, 1, 0))
+        for word, number in (("01000000", 1), ("ff0f0000", 4095), ("ffffffff", 4294967295)):
+            with self.subTest(word=word):
+                frame = (EVENT_HEADER + SUBEVENT_START + bytes(8) + bytes.fromhex(word) + bytes.fromhex("efefefef")
+                         + empty_channels + SUBEVENT_END + EVENT_END)
+                self.assertEqual(Event(1, frame).event_number, number)
 
 
 if __name__ == "__main__":

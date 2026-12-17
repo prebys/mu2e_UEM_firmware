@@ -1,6 +1,7 @@
 """Shared utilities for parsing events and timestamps from the .dat byte stream."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Iterator, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -14,21 +15,79 @@ EVENT_END = b"\xfc\xfc\xfc\xfc"
 FULL_EVENT_TRAILER = SUBEVENT_END + EVENT_END
 
 
-def iter_event_matches(data: bytes) -> Iterator[tuple[int, int]]:
-    """Yield `(start, end)` offsets for events found in `data`."""
+def read_capture_header(data) -> tuple[list[str], int]:
+    """Return the leading collector comments and the offset of binary data."""
+    headers = []
     cursor = 0
+    while data[cursor:cursor + 1] == b"#":
+        newline = data.find(b"\n", cursor, cursor + 8192)
+        if newline == -1 or len(headers) == 1000:
+            raise ValueError("Capture header is incomplete or unexpectedly large")
+        headers.append(data[cursor:newline].decode(errors="replace").strip())
+        cursor = newline + 1
+    return headers, cursor
+
+
+@dataclass
+class CaptureFraming:
+    frames: int = 0
+    recovered: int = 0
+    malformed_frames: int = 0
+    splits: int = 0
+    unframed_bytes: int = 0
+    tail_bytes: Optional[int] = 0
+
+    def acquisitions(self, data, offset: int) -> Iterator[bytes]:
+        """Yield logical acquisitions and retain framing statistics for the consumed stream."""
+        cursor = offset
+        for start, end in iter_event_matches(data, offset):
+            self.unframed_bytes += start - cursor
+            cursor = end
+            self.frames += 1
+            frame = data[start:end]
+            header_offset = TIMESTAMP_PACKET_LEN if frame.startswith(TIMESTAMP_MARKER) else 0
+            valid_start = frame.startswith(EVENT_HEADER + SUBEVENT_START, header_offset)
+            if not valid_start or len(frame) % 4 or frame.count(SUBEVENT_START) != frame.count(SUBEVENT_END):
+                self.malformed_frames += 1
+            groups = split_logical_events_on_subevent_reset(frame)
+            self.splits += len(groups) - 1
+            yield from groups
+        self.tail_bytes = len(data) - cursor
+        if not self.frames:
+            for event in iter_event_bytes_by_subevent_reset(data, offset):
+                self.recovered += 1
+                self.tail_bytes = None  # Recovery synthesizes boundaries and cannot certify byte coverage.
+                yield event
+
+    def warnings(self) -> list[str]:
+        warnings = []
+        if not self.frames:
+            warnings.append("No complete framed acquisitions")
+        if self.recovered:
+            warnings.append("Recovered acquisitions using subevent counter resets")
+        if self.splits:
+            warnings.append("Split framed acquisitions at subevent counter resets")
+        if self.unframed_bytes or self.tail_bytes or self.malformed_frames:
+            warnings.append("Framing gaps, malformed frames, or a truncated final acquisition")
+        return warnings
+
+
+def iter_event_matches(data, start_offset: int = 0) -> Iterator[tuple[int, int]]:
+    """Yield `(start, end)` offsets for events in a byte string or memory map."""
+    cursor = start_offset
     data_len = len(data)
     while cursor < data_len:
         start = data.find(EVENT_HEADER, cursor)
-        ts_start = data.find(TIMESTAMP_MARKER, cursor)
-        if ts_start != -1 and (start == -1 or ts_start <= start) and ts_start + TIMESTAMP_PACKET_LEN <= data_len:
-            candidate_header = data.find(EVENT_HEADER, ts_start + TIMESTAMP_PACKET_LEN)
-            if candidate_header == ts_start + TIMESTAMP_PACKET_LEN:
-                start = ts_start
         if start == -1:
             break
+        ts_start = data.find(TIMESTAMP_MARKER, cursor, start + len(TIMESTAMP_MARKER))
+        if ts_start != -1:
+            after_timestamp = ts_start + TIMESTAMP_PACKET_LEN
+            if data[after_timestamp:after_timestamp + len(EVENT_HEADER)] == EVENT_HEADER:
+                start = ts_start
 
-        payload_start = start + (TIMESTAMP_PACKET_LEN if data.startswith(TIMESTAMP_MARKER, start) else 0)
+        has_timestamp = data[start:start + len(TIMESTAMP_MARKER)] == TIMESTAMP_MARKER
+        payload_start = start + (TIMESTAMP_PACKET_LEN if has_timestamp else 0)
         trailer = data.find(FULL_EVENT_TRAILER, payload_start)
         if trailer == -1:
             break
@@ -42,6 +101,30 @@ def iter_event_bytes(data: bytes) -> Iterator[bytes]:
     """Yield each event as a byte string."""
     for start, end in iter_event_matches(data):
         yield data[start:end]
+
+
+def iter_event_bytes_by_subevent_reset(data, start_offset: int = 0) -> Iterator[bytes]:
+    """Recover logical events when a stream has subevent trailers but no event trailers."""
+    cursor = start_offset
+    group: list[bytes] = []
+    previous: Optional[int] = None
+    while True:
+        start = data.find(SUBEVENT_START, cursor)
+        if start == -1:
+            break
+        end = data.find(SUBEVENT_END, start)
+        if end == -1:
+            break
+        cursor = end + len(SUBEVENT_END)
+        subevent = data[start:cursor]
+        number = _decode_le_u32(subevent[12:16])
+        if previous is not None and number <= previous:
+            yield EVENT_HEADER + b"".join(group) + EVENT_END
+            group.clear()
+        group.append(subevent)
+        previous = number
+    if group:
+        yield EVENT_HEADER + b"".join(group) + EVENT_END
 
 
 def iter_event_hex_strings(data: bytes) -> Iterator[bytes]:
