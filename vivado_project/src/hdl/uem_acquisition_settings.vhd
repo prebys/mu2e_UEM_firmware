@@ -13,6 +13,7 @@ package uem_profile is
     card : std_logic;
     -- Bit 4 selects RAW4. Bit 3 is reserved for pending on bus readback.
     raw_mode : std_logic_vector(4 downto 0);
+    replay : std_logic_vector(2 downto 0); -- enable, slot
     first_tick : std_logic_vector(15 downto 0);
   end record;
 
@@ -20,7 +21,7 @@ package uem_profile is
   constant initial_settings : settings_t := (
     buffer_csr => x"00000001", trigger_mask => x"00", prescale => x"0000",
     groups => x"00000001", height_limit => x"00000001", area_limit => x"00000005",
-    card => '0', raw_mode => "00000", first_tick => x"0000", others => x"00000000"
+    card => '0', replay => "000", raw_mode => "00000", first_tick => x"0000", others => x"00000000"
   );
   function is_setting(address : reg_t) return boolean;
   function changed(old : settings_t; address : reg_t; data : word_t) return settings_t;
@@ -32,7 +33,7 @@ package body uem_profile is
   begin
     case address is
       when x"0030" | x"0034" | x"0038" | x"003c" | x"0040" | x"0044" | x"0048" |
-           x"004c" | x"0050" | x"0054" | x"0058" | x"0078" | x"009c" | x"00a0" => return true;
+           x"004c" | x"0050" | x"0054" | x"0058" | x"0078" | x"009c" | x"00a0" | x"00c0" => return true;
       when others => return false;
     end case;
   end;
@@ -55,6 +56,7 @@ package body uem_profile is
       when x"0078" => p.card := data(0);
       when x"009c" => p.raw_mode := data(4 downto 0);
       when x"00a0" => p.first_tick := data(15 downto 0);
+      when x"00c0" => p.replay := data(2 downto 0);
       when others => null;
     end case;
     return p;
@@ -93,7 +95,10 @@ package body uem_profile is
       when x"0038" => return (data and x"70fffffe") = x"00000000";
       when x"003c" => return v <= 255;
       when x"0040" | x"0050" => return v <= 65535;
-      when x"0044" => return v <= 300000000;
+      when x"0044" => return v <= 300000000 and old.replay(2) = '0';
+      -- For short nonzero gates adc_trigger presents delay+2 quartets.
+      when x"00c0" => return v = 0 or
+          (v >= 4 and v <= 7 and unsigned(old.gate_ticks) >= 1 and unsigned(old.gate_ticks) <= 126);
       when x"0048" => return old.raw_mode(0) = '0' and v >= 1 and v <= 512;
       when x"004c" => return v <= 99;
       when x"0054" => return old.raw_mode(0) = '0' and v <= 511 and data(0) = '1'
@@ -119,7 +124,8 @@ use ieee.numeric_std.all;
 use work.uem_profile.all;
 
 entity uem_acquisition_settings is
-  generic (experimental_gate_ack : boolean := false);
+  generic (experimental_gate_ack : boolean := false;
+           use_sample_replay : boolean := false);
   port (
     bus_clk, adc_clk, readout_clk : in std_logic;
     write_enable : in std_logic;
@@ -129,7 +135,9 @@ entity uem_acquisition_settings is
     bus_settings, adc_settings : out settings_t;
     readout_height, readout_area, readout_submax : out word_t;
     config_status : out word_t;
-    trigger_inhibit : out std_logic
+    trigger_inhibit : out std_logic;
+    replay_ready : in std_logic_vector(3 downto 0) := "0000"; -- bus domain
+    stream_on : in std_logic := '0' -- ADC domain
   );
 end entity;
 
@@ -184,7 +192,9 @@ begin
       case state is
         when Idle => null;
         when ValidateWrite =>
-          if not valid(committed, reg, value) then
+          if not valid(committed, reg, value) or
+             (reg = x"00c0" and value(2) = '1' and
+              replay_ready(to_integer(unsigned(value(1 downto 0)))) = '0') then
             invalid_error <= '1';
             rejected <= '1';
             state <= Idle;
@@ -206,7 +216,8 @@ begin
           end if;
       end case;
 
-      if write_enable = '1' and held = '0' and is_setting(address) then
+      if write_enable = '1' and held = '0' and is_setting(address) and
+         (address /= x"00c0" or use_sample_replay) then
         rejected <= '0';
         if address = x"0044" and unsigned(data) > 300000000 then
           gate_error <= '1';
@@ -254,9 +265,11 @@ begin
           -- Resolve a race against the actual ADC decision, regardless of
           -- the bus's synchronized view. Never wait for a busy gate to end.
           ack <= tag_sync(2);
-          reject_adc <= gate_reset or gate_accept or counting or gate_busy;
-          if (gate_reset or gate_accept or counting or gate_busy) = '0' then
-            reg := request_sync(47 downto 32);
+          reg := request_sync(47 downto 32);
+          reject_adc <= '1';
+          if (gate_reset or gate_accept or counting or gate_busy) = '0' and
+             not (use_sample_replay and reg = x"00c0" and stream_on = '1') then
+            reject_adc <= '0';
             applied <= changed(applied, reg, request_sync(31 downto 0));
             -- Let both input-selection synchronizers settle. Any previous
             -- qualified decision in this interval is counted as rejected.

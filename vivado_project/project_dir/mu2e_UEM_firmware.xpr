@@ -545,6 +545,20 @@
           <Attr Name="UsedIn" Val="simulation"/>
         </FileInfo>
       </File>
+      <File Path="$PPRDIR/../src/hdl/replay_presets.vhd">
+        <FileInfo>
+          <Attr Name="Library" Val="hep337dev"/>
+          <Attr Name="UsedIn" Val="synthesis"/>
+          <Attr Name="UsedIn" Val="simulation"/>
+        </FileInfo>
+      </File>
+      <File Path="$PPRDIR/../src/hdl/uem_replay_ram.vhd">
+        <FileInfo>
+          <Attr Name="Library" Val="hep337dev"/>
+          <Attr Name="UsedIn" Val="synthesis"/>
+          <Attr Name="UsedIn" Val="simulation"/>
+        </FileInfo>
+      </File>
       <File Path="$PPRDIR/../src/hdl/uem_acquisition_settings.vhd">
         <FileInfo>
           <Attr Name="Library" Val="hep337dev"/>

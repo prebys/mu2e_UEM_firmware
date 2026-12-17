@@ -41,7 +41,8 @@ use hep337dev.amc502.all;
 entity top_fmc228_pcie is
   generic (experimental_gate_ack : boolean := false;
            uem_build_id : natural := 0;
-           use_recycled_v2 : boolean := false);
+           use_recycled_v2 : boolean := false;
+           use_sample_replay : boolean := false);
   port (
     clk100mhz1_p : in std_logic;
     clk100mhz1_n : in std_logic;
@@ -454,7 +455,8 @@ end component;
   component fmc228_interface is
   generic (experimental_gate_ack : boolean := false;
            uem_build_id : natural := 0;
-           use_recycled_v2 : boolean := false);
+           use_recycled_v2 : boolean := false;
+           use_sample_replay : boolean := false);
   port (
     u : out std_logic_vector(2 downto 0);
     trig_in : in std_logic;
@@ -890,7 +892,8 @@ begin
   fmc228_card0_imp : fmc228_interface
   generic map (experimental_gate_ack => experimental_gate_ack,
                uem_build_id => uem_build_id,
-               use_recycled_v2 => use_recycled_v2)
+               use_recycled_v2 => use_recycled_v2,
+               use_sample_replay => use_sample_replay)
   port map (
     u => fmc_led,
     -- Each input has its own two-stage synchronizer before the ADC mux.
