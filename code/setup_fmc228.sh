@@ -82,4 +82,4 @@ EOF
 echo "test"
 source /disk2/miniconda3/etc/profile.d/conda.sh
 conda activate base
-python3 adc_trigger_settings.py
+python3 adc_trigger_settings_original.py

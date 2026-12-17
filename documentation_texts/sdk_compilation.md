@@ -27,3 +27,41 @@ project to access the project settings changed the project files.
 
 Then load that generated `monitor_amc502_fmc228.elf` file into the Vivado project and reassociate it with the 
 microblaze IP instance.
+
+## Build the selected monitor from a terminal
+
+Use an isolated checkout and the **SDK 2016.2 MicroBlaze compiler**. The commands
+below were used on the Linux DAQ build host, where that compiler reports GCC
+5.2.0. The Makefile links the repository's standalone 5.5 BSP libraries.
+
+From the checkout root, expose the compiler and recover the generated headers
+if the BSP include directory is missing. The archived `system.mss` and hardware
+definition match the BSP used by the current project.
+
+```bash
+set -euo pipefail
+export PATH="/opt/Xilinx/SDK/2016.2/gnu/microblaze/lin/bin:$PATH"
+mb-gcc --version
+bsp=vivado_project/src/sdk/standalone_bsp_0
+if [[ ! -f "$bsp/microblaze_I/include/xparameters.h" ]]; then
+    git archive 9914dbef7054b395e90a8649eb0d3a52024a566d \
+        mu2e_UEM_firmware.sdk/standalone_bsp_0/microblaze_I/include |
+        tar -x --strip-components=2 -C "$bsp"
+fi
+
+cd vivado_project/src/sdk/monitor_amc502/Debug
+make -B -f makefile monitor_amc502_fmc228.elf
+mb-readelf -l monitor_amc502_fmc228.elf
+cp monitor_amc502_fmc228.elf ../monitor_amc502_fmc228.elf
+sha256sum monitor_amc502_fmc228.elf ../monitor_amc502_fmc228.elf
+```
+
+The second ELF is the path the XPR selects for `U0/microblaze_I`. Confirm that
+both checksums match. On v29.3, `mb-nm monitor_amc502_fmc228.elf` also shows
+`setup_mux` and `mux_rows`.
+
+For a monitor-only image, provide Vivado 2016.2 UpdateMEM with the matching
+routed bitfile and `.mmi`, the rebuilt ELF, and the MMI processor instance
+`mcs_imp/U0/microblaze_I`. Apply the old ELF to the baseline as a control and
+compare configuration payload bytes. After inserting the new ELF, an
+old-ELF replay on a scratch copy should reproduce the baseline payload again.

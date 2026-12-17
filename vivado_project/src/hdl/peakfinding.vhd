@@ -23,6 +23,7 @@ use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 
 entity peakfinding is
+  generic (use_recycled_v2 : boolean := false);
   port (
     rst : in std_logic;
     clk_a : in std_logic;
@@ -43,12 +44,34 @@ entity peakfinding is
     sumvalue : out std_logic_vector(31 downto 0);
     outevn_number : out std_logic_vector(31 downto 0);
     outsumevn_number : out std_logic_vector(31 downto 0);
-    --startprocess : in std_logic;
-    dout : out std_logic_vector(31 downto 0)
+    dout : out std_logic_vector(31 downto 0);
+    readout_reset : in std_logic := '0';
+    clear_data : in std_logic := '0'
   );
 end peakfinding;
 
 architecture Behavioral of peakfinding is
+
+ component recycled_peak
+  port (
+    clk, rst, clear_fifo, inwr : in std_logic;
+    sample0, sample1, sample2, sample3 : in std_logic_vector(15 downto 0);
+    threshold : in std_logic_vector(15 downto 0);
+    fifo_reset, height_valid, area_valid : out std_logic;
+    height_word : out std_logic_vector(63 downto 0);
+    area_frame : out std_logic_vector(191 downto 0)
+  );
+ end component;
+
+ component recycled_area_fifo
+  port (
+    rst, wr_clk, wr_en : in std_logic;
+    frame : in std_logic_vector(191 downto 0);
+    rd_clk, rd_en : in std_logic;
+    valid : out std_logic;
+    dout : out std_logic_vector(31 downto 0)
+  );
+ end component;
 
  component min_module
    port (
@@ -98,7 +121,8 @@ architecture Behavioral of peakfinding is
     --outvalid_height : out std_logic;
     --outempty_height : out std_logic;     
     owr_peak_height : out std_logic;   
-    dout_height : out std_logic_vector(63 downto 0)    
+    dout_height : out std_logic_vector(63 downto 0);
+    clear_fifo : in std_logic := '0'
     
     );
  end component;
@@ -165,8 +189,6 @@ architecture Behavioral of peakfinding is
 
 
 
-  constant word_count : integer := 1;
-  signal count : integer range 0 to word_count-1;
 
   signal data : std_logic_vector(63 downto 0);
 
@@ -213,7 +235,7 @@ architecture Behavioral of peakfinding is
   signal sumevn_number : std_logic_vector(31 downto 0);
   signal sumpeak_value : std_logic_vector(31 downto 0);
   signal inwrdata : std_logic;
-  signal fifo_rst : std_logic;
+  signal producer_reset, fifo_reset : std_logic;
   --constant peak_count : integer := to_integer(unsigned(inpeakhigh_count));  --81;  --81; 
   --constant sum_count : integer := to_integer(unsigned(inpeakhigh_count));  --123;  --123; 
     
@@ -280,9 +302,14 @@ begin
  --  doutmax => datamax_value
  -- );
 
+ -- Normal gates keep the existing producer reset and FIFO clear on
+ -- acquisition start. A zero gate has no sample strobe to clear the FIFO.
+ producer_reset <= rst or clear_data;
+
+ legacy_detector : if not use_recycled_v2 generate
  sum_imp : sumarea_module
    port map (
-    rst => rst,
+    rst => producer_reset,
     clk_a => clk_a, 
     inwr => inwrdata,
     startplus => sumarea_startplus,
@@ -304,7 +331,8 @@ begin
     outevent_number => sumevn_number,
     sumpeak_out=>sumpeak_value,
 
-    orst => fifo_rst,
+    clear_fifo => clear_data,
+    orst => fifo_reset,
     owr_peak_sum => wr_peak_sum,
     dout_sum => fifo_sumarea_data, 
 
@@ -315,6 +343,35 @@ begin
     dout_height => fifo_peakhigh_data    
     
    );
+
+ end generate;
+
+ recycled_detector : if use_recycled_v2 generate
+   signal frame : std_logic_vector(191 downto 0);
+   signal height_valid : std_logic;
+ begin
+   detector : recycled_peak
+     port map (
+       clk => clk_a, rst => producer_reset, clear_fifo => clear_data, inwr => inwrdata,
+       sample0 => data_org0, sample1 => data_org1, sample2 => data_org2, sample3 => data_org3,
+       threshold => inthr(15 downto 0), fifo_reset => fifo_reset,
+       height_valid => height_valid, height_word => fifo_peakhigh_data,
+       area_valid => wr_peak_sum, area_frame => frame
+     );
+
+   wr_peak_height <= height_valid and not fifo_full_height;
+   areas : recycled_area_fifo
+     port map (
+       rst => fifo_reset, wr_clk => clk_a, wr_en => wr_peak_sum, frame => frame,
+       rd_clk => clk_b, rd_en => sumarea_rden, valid => sumarea_valid, dout => sumarea_data
+     );
+
+   -- Unused legacy debug ports. The formatter reads the two FIFOs.
+   sumpeak_value <= (others => '0');
+   sumevn_number <= (others => '0');
+   peakhigh_value <= (others => '0');
+   evn_number <= (others => '0');
+ end generate;
 
 -- ph_imp : peakhigh_module
 --   port map (
@@ -346,7 +403,7 @@ begin
 
   peakhighfifo_imp : peakhigh_fifo
     port map (
-        rst => fifo_rst, --rst,
+        rst => fifo_reset,
         wr_clk => clk_a,
         full => fifo_full_height,
         din => fifo_peakhigh_data, --peak_data_64bit, --peak_data,
@@ -358,9 +415,10 @@ begin
         rd_en => peakhigh_rden --rden_height --fifo_rden_height 
    );
 
+ legacy_areas : if not use_recycled_v2 generate
  sumareafifo_imp : sumarea_fifo
     port map (
-        rst => fifo_rst, --rst,
+        rst => fifo_reset,
         wr_clk => clk_a,
         full => fifo_full_sumarea,
         din => fifo_sumarea_data, --fifo_data_in,
@@ -371,22 +429,29 @@ begin
         dout => sumarea_data, --fifo_data_out,
         rd_en => sumarea_rden --fifo_rden 
    );
+ end generate;
 
-
-
-  process ( rst, clk_b )
-    variable stat : std_logic_vector(31 downto 0);
+  -- The request and its history must reset on the same readout clock
+  -- as peakdata_stream. The ADC producer reset is not a readout enable.
+  process (clk_b)
   begin
-    if ( clk_b'event and clk_b = '1' ) then
-      last_inreq1 <= inreq1;
-      if ( rst = '1' ) then
+    if rising_edge(clk_b) then
+      if readout_reset = '1' then
+        state <= Idle;
+        last_inreq1 <= '0';
+        outdone <= '0';
+        outwr <= '0';
+        sumarea_startplus <= '0';
+        peakhigh_rden <= '0';
+        sumarea_rden <= '0';
       else
+        last_inreq1 <= inreq1;
         case state is
         when Idle =>
           outdone <= '0';
           outwr <= '0';
-          count <= word_count-1;
           sumarea_startplus <= '0';
+          peakhigh_rden <= '0';
           sumarea_rden <= '0';
           count_high <= unsigned(inpeakhigh_count); --peak_count - 1;
           count_sum <= unsigned(inpeakarea_count); --sum_count - 1; --peak_count - 1;
@@ -426,15 +491,12 @@ begin
           else
               outwr <= '0';
           end if;
-          --if( count = 0 ) then
           --if(peakhigh_empty = '1') then
           if(count_high = 0) then
               state <= SendDataPeakEndWait;
-              count <= word_count-1;
               --outwr <= '0';
               peakhigh_rden <= '0';
           else 
-              count <= count - 1;
               count_high <= count_high - 1;
               state <= SendDataPeak;
           end if;
@@ -476,7 +538,6 @@ begin
            end if;
 
           
-          --if( count = 0 ) then
           --if( sumarea_empty = '1') then
           if( count_sum = 0) then
                state <= SendDataSumEndWait;
@@ -484,7 +545,6 @@ begin
                --outwr <= '0';
 
            else 
-               count <= count - 1;
                count_sum <= count_sum - 1;
                state <= SendDataSum;
            end if;

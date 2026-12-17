@@ -49,7 +49,8 @@ entity sumarea_module is
     dout_sum : out std_logic_vector(31 downto 0);
 
     owr_peak_height: out std_logic;
-    dout_height : out std_logic_vector(63 downto 0)
+    dout_height : out std_logic_vector(63 downto 0);
+    clear_fifo : in std_logic := '0'
 
 
   );
@@ -64,46 +65,18 @@ signal thr : std_logic_vector(15 downto 0) := x"B000";  -- 0xB000 = -20480
 --   the top 16 bits will be ignored. 
 --   No extra logic is needed to convert the 32-bit value to 16 bits
 
-signal sum : std_logic_vector(31 downto 0):=( others => '0' );
-signal sum0 : std_logic_vector(31 downto 0):=( others => '0' );
-signal sum_pulse : std_logic_vector(31 downto 0):=( others => '0' );
-signal sum0_stop : std_logic;
-signal minpeak_stop : std_logic;
+signal datainsum : signed(31 downto 0) := (others => '0');
+signal datasum0, datasum1, datasum2, datasum3 : signed(31 downto 0);
+signal running_sum, full_area, partial_area, pending_partial : signed(31 downto 0);
+signal area_minimum, pending_minimum : signed(15 downto 0);
 
-signal datainsum : std_logic_vector(31 downto 0):=( others => '0' );
-signal latch_datainsum : std_logic_vector(31 downto 0):=( others => '0' );
-signal latch2_datainsum : std_logic_vector(31 downto 0):=( others => '0' );
-signal latch3_datainsum : std_logic_vector(31 downto 0):=( others => '0' );
+subtype peak_tick_t is unsigned(31 downto 0);
+signal wire_tick : peak_tick_t := to_unsigned(1, peak_tick_t'length);
+signal maximum_tick, begin_tick, end_tick, pending_tick : peak_tick_t;
+signal height_pending, area_has_height : std_logic := '0';
 
-signal datasum0 : std_logic_vector(31 downto 0);
-signal datasum1 : std_logic_vector(31 downto 0);
-signal datasum2 : std_logic_vector(31 downto 0);
-signal datasum3 : std_logic_vector(31 downto 0);
-
-constant data_count : integer := 4096; --8192;
-
-signal counter : integer range 0 to data_count-1;
-signal latch_counter1 : integer range 0 to data_count-1;
-signal latch_counter2 : integer range 0 to data_count-1;
-
-constant data_count_64bit : integer := 200000000; --8192;
-
-signal counter_64bit : integer range 0 to data_count_64bit - 1;
-signal latch_counter0_64bit : integer range 0 to data_count_64bit - 1;
-signal latch_counter1_64bit : integer range 0 to data_count_64bit - 1;
-signal latch_counter2_64bit : integer range 0 to data_count_64bit - 1;
-
-signal fifo_rst : std_logic;
-
+signal fifo_rst : std_logic := '0';
 signal last_inwr : std_logic;
-signal event_number : unsigned(31 downto 0):=( others => '0');
-signal last_ibusy : std_logic;
-signal ibusy : std_logic;
-
-signal peak_data0_64bit : std_logic_vector (31 downto 0);
-signal peak_data0_tmp : std_logic_vector (15 downto 0);
-signal minpeak : std_logic_vector (15 downto 0);
-signal maxdata : std_logic_vector(15 downto 0) := x"8000";
 
 constant WINDOW_TOP_INDEX : integer := 19; -- 20 samples in the window
 
@@ -148,8 +121,7 @@ signal comp_min_23 : boolean;  -- comparison between inputs(2) and inputs(3)
   type sumstate_t is ( Idle,
                     WaitCount,
                     SendSum1,
-                    SendSum2,
-                    SendSum3,
+                    InPulse,
                     SendStrobeCheck,
                     SendStrobe0,
                     SendStrobe1,
@@ -175,12 +147,10 @@ end function;
 
 begin
 
-  ibusy <= inbusy;
-
-  datasum0 <= std_logic_vector(resize(samples_full(8), datasum0'length));
-  datasum1 <= std_logic_vector(resize(samples_full(9), datasum1'length));
-  datasum2 <= std_logic_vector(resize(samples_full(10), datasum2'length));
-  datasum3 <= std_logic_vector(resize(samples_full(11), datasum3'length));
+  datasum0 <= resize(samples_full(8), datasum0'length);
+  datasum1 <= resize(samples_full(9), datasum1'length);
+  datasum2 <= resize(samples_full(10), datasum2'length);
+  datasum3 <= resize(samples_full(11), datasum3'length);
 
   orst <= fifo_rst;
 
@@ -226,13 +196,8 @@ begin
   if ( clk_a'event and clk_a = '1' ) then
 
     -- datainsum processing
-    datainsum <= std_logic_vector(signed(datasum0) + signed(datasum1) + signed(datasum2) + signed(datasum3));
-    latch_datainsum <= datainsum;
-    latch2_datainsum <= latch_datainsum;
-    latch3_datainsum <= latch2_datainsum;
-
+    datainsum <= datasum0 + datasum1 + datasum2 + datasum3;
     last_inwr <= inwr;
-    last_ibusy <= ibusy;
 
     -- shift the samples down by 4
     -- samples(0) is the oldest sample (t=12 or 20 depending on the window size)
@@ -342,305 +307,132 @@ begin
   end if;
 end process;
 
--- STATE MACHINE
- process ( clk_a )
+  process (clk_a)
+    variable next_sum : signed(31 downto 0);
+    variable selected_sample : signed(15 downto 0);
   begin
-    if ( clk_a'event and clk_a = '1' ) then
-      if ( rst = '1' ) then
-          event_number <= (others => '0');
-          sum <= ( others => '0' );
-          sum0 <= ( others => '0' );
-          sum_pulse <= ( others => '0' );
-          counter <= 0;
-          counter_64bit <=0;
-          sumstate <= Idle;
-          thr <= ithr(15 downto 0);
+    if rising_edge(clk_a) then
+      owr_peak_height <= '0';
+      owr_peak_sum <= '0';
+      height_pending <= '0';
+      -- Only this ADC register drives the asynchronous FIFO reset inputs.
+      -- A zero gate has no first write. Carry its full clear pulse through
+      -- this register, without delaying the ordinary first-write reset.
+      fifo_rst <= clear_fifo;
+      if rst = '1' then
+        sumstate <= Idle;
+        wire_tick <= to_unsigned(1, wire_tick'length);
+        area_has_height <= '0';
+        thr <= ithr(15 downto 0);
       else
+        wire_tick <= wire_tick + 1;
+        -- Keep the emitted height value, its tick and its partial sum together.
+        -- The extra stage keeps the sample mux off the minimum comparison path.
+        if height_pending = '1' and (area_has_height = '0' or pending_minimum < area_minimum) then
+          area_minimum <= pending_minimum;
+          maximum_tick <= pending_tick;
+          partial_area <= pending_partial;
+          area_has_height <= '1';
+        end if;
+
         case sumstate is
-
           when Idle =>
-             sum <= sum;
-             event_number <= event_number;
-             counter <= 0;
-             counter_64bit <= 0;
-             owr_peak_height <= '0';
-             owr_peak_sum <= '0';
-             thr <= ithr(15 downto 0);
-             if(inwr = '1' and last_inwr = '0') then
-                       sumstate <= WaitCount;
-                       sum <= ( others => '0' );
-                       counter <= 0; --counter + 1;
-                       counter_64bit <= 0;
-                       fifo_rst <= '1';
-                       event_number <= event_number + 1;
-             end if;
+            wire_tick <= to_unsigned(1, wire_tick'length);
+            thr <= ithr(15 downto 0);
+            if inwr = '1' and last_inwr = '0' then
+              fifo_rst <= '1';
+              sumstate <= WaitCount;
+            end if;
 
-         when WaitCount =>
-            fifo_rst <='0';
-            owr_peak_height <= '0';
-            owr_peak_sum <= '0';
-            sum0_stop <='0';
-            minpeak_stop <='0';
-               if(counter = 4) then
-                   sumstate <= SendSum1;
-                else
-                    counter <= counter + 1;
-                    counter_64bit <= counter_64bit + 1;
-                end if;
+          when WaitCount =>
+            if wire_tick(2 downto 0) = 5 then
+              wire_tick <= wire_tick;
+              sumstate <= SendSum1;
+            end if;
 
           when SendSum1 =>
-             sum0_stop <='0';
-             minpeak_stop <='0';
-             owr_peak_height <= '0';
-             owr_peak_sum <= '0';
-             counter <= counter + 1;
-             counter_64bit <= counter_64bit + 1;
-             if (inwr='1') then
-               --------------------------------------------------------------
-               --  sum area condition at latch_datain_org
-               --  ----------------------------------------------------------
-               if(    (samples_full(4) < signed(thr) )                   
-               and (samples_full(5) < signed(thr) )                   
-               and (samples_full(6) < signed(thr) )                   
-               and (samples_full(7) < signed(thr) )
-               --------------------------------------------------------------
-               --  end sum area condition at latch_datain_org
-               --------------------------------------------------------------
+            if inwr /= '1' then
+              sumstate <= Idle;
+            elsif samples_full(4) < signed(thr) and samples_full(5) < signed(thr) and
+                  samples_full(6) < signed(thr) and samples_full(7) < signed(thr) then
+              begin_tick <= wire_tick;
+              running_sum <= datainsum;
+              area_has_height <= '0';
+              sumstate <= InPulse;
+            end if;
 
-               --------------------------------------------------------------
-               --  sum area condition at datain_org
-               --  ----------------------------------------------------------
+          when InPulse =>
+            -- datainsum belongs to samples_full(4..7) at this edge.
+            if all_above_threshold(samples_full, signed(thr)) then
+              next_sum := running_sum;
+              full_area <= running_sum;
+              end_tick <= wire_tick;
+              sumstate <= SendStrobeCheck;
+            else
+              next_sum := running_sum + datainsum;
+              running_sum <= next_sum;
+            end if;
 
-               ) then
-                   sumstate <= SendSum2;
-                   sum <= ( others => '0' );
-                   sum0 <= ( others => '0' );
-                   sum_pulse <= ( others => '0' );
-                   minpeak <= ( others => '0' );
-                   peak_data0_tmp <= ( others => '0' );
-                   sum0_stop <='0';
-                   minpeak_stop <='0';
-                   latch_counter1 <= counter;
-                   latch_counter1_64bit <= counter_64bit;
-                   --counter <= counter + 1;
-                   event_number <= event_number + 1;
-               end if;
-
-             else
-                 sumstate <= Idle;
-                 --wr_area <= '0';
-                 owr_peak_sum <= '0';
-                 counter <= 0;
-                 counter_64bit <= 0;
-             end if;
-
-          when SendSum2 =>
-
-            
-             counter <= counter + 1;
-             counter_64bit <= counter_64bit + 1;
-             sum <= std_logic_vector(signed(sum) + signed(latch2_datainsum));
-             owr_peak_sum <= '0';
-                if( all_above_threshold(samples_full, signed(thr)) ) then
-                    sumstate <= SendStrobeCheck; --SendStrobe0;
-                    latch_counter2 <= counter;
-                    latch_counter2_64bit <= counter_64bit;
-                 elsif (sum0_stop = '1') then
-			               sum0 <= sum;
-                        latch_counter0_64bit <= counter_64bit;
-                        sumstate <= SendSum3;
-		            else
-			               sum0 <= sum0;
-                        sumstate <= SendSum2;
-                 end if;
-
-                  -- -- Print comparisons between adjacent samples from 0 to 11
-                  -- PrintT("");  -- print a blank line for spacing
-                  -- for i in 0 to 10 loop
-                  --    Print("samples_full(" & integer'image(i) & ") > samples_full(" & integer'image(i+1) & ") = " &
-                  --          boolean'image(samples_full(i) > samples_full(i+1)));
-                  -- end loop;
-
-
-
-                --=============================================================
-                -- peak high with data one by one
-                --==============================================================
-
-               -- assume no peak. if a peak is found, this will be overwritten
-               owr_peak_height <= '0';  -- signals "there is no peak"
-
-               if peak_found then
-                  owr_peak_height <= '1';  -- signals "there is a peak", 
-
-                  -- Format: [2-bit peak_type ("01")] & [2-bit position] & [28-bit counter] & [16-bit padding] & [12-bit peak]
-                  dout_height <= 
-                    "01" &  -- this is always 01, not sure what it means, maybe it means it's a peak in the middle four peaks of the 20
-                    std_logic_vector(to_unsigned(min_index_pipeline(1), 2)) &  -- this shows where in the middle four points is the peak
-                    std_logic_vector(to_unsigned((counter_64bit + 1), 28)) &  -- a counter that just increments every clock cycle
-                    x"0000" &  -- idk what this is, maybe just padding, they ran out of things to put here
-                    std_logic_vector(samples_full(4 + min_index_pipeline(1)));  -- the peak height
-                  
-                  minpeak <= std_logic_vector(samples_full(4 + min_index_pipeline(1)));  -- the peak height (again)
-                  sum0_stop <= '1';  -- signals for this sumstate to end and move onto SendSum3
-                end if;
-
-                  --==================================================================
-                  -- end
-                  --==================================================================
-                     
-          when SendSum3 =>
-             sum0_stop <= sum0_stop;
-             counter <= counter + 1;
-             counter_64bit <= counter_64bit + 1;
-             owr_peak_sum <= '0';
-             sum <= std_logic_vector(signed(sum) + signed(latch2_datainsum));
-                if( all_above_threshold(samples_full, signed(thr)) ) then
-                    sumstate <= SendStrobeCheck; --SendStrobe0;
-                    latch_counter2 <= counter;
-                    latch_counter2_64bit <= counter_64bit;
-		                sum_pulse <= sum;
-                 else
-	                sum_pulse <= sum_pulse;
-                   sumstate <= SendSum3;
-                 end if;
-
-                if(                    --minpeak_stop ='1'
-                    signed(minpeak) >  signed(peak_data0_tmp)
-                   ) then
-                      peak_data0_64bit <=  x"0000" & std_logic_vector(signed(peak_data0_tmp(15 downto 0) ));
-                      sum0 <= sum;
-                      minpeak <= peak_data0_tmp;
-                else
-                      sum0 <= sum0;
-                      peak_data0_64bit <=  x"0000" & std_logic_vector(signed(minpeak(15 downto 0) ));
-                      minpeak <= minpeak;
-                end if;
-
-                --=============================================================
-                -- peak high with data one by one
-                --==============================================================
-
-                -- default these to '0' for the state, and they still stay zero unless set to '1' in the loop below
-                owr_peak_height <= '0';
-                minpeak_stop <= '0';
-
-               if peak_found then
-                  owr_peak_height <= '1';  -- signals "there is a peak", 
-
-                  -- Format: [2-bit peak_type ("01")] & [2-bit position] & [28-bit counter] & [16-bit padding] & [12-bit peak]
-                  dout_height <= 
-                    "01" &  -- this is always 01, not sure what it means, maybe it means it's a peak in the middle four peaks of the 12
-                    -- min_index_pipeline is an array of integers 0-3 showing where the mininum was in each of those windows
-                    -- min_index_pipeline(2) is the index of the minimum in the middle four samples (samples_full(8) to samples_full(11))
-                    std_logic_vector(to_unsigned(min_index_pipeline(1), 2)) &  -- this shows where in the middle four points is the peak
-                    std_logic_vector(to_unsigned((counter_64bit + 1), 28)) &  -- a counter that just increments every clock cycle
-                    x"0000" &  -- idk what this is, maybe just padding, they ran out of things to put here
-
-                    -- we want to pull the data out of the middle window, so samples_full(8) to samples_full(11)
-                    std_logic_vector(samples_full(4 + min_index_pipeline(1)));  -- the peak height
-
-                  peak_data0_tmp <= std_logic_vector(samples_full(4 + min_index_pipeline(1)));  -- the peak height (again)
-                  minpeak_stop <='1';
-                end if;
-
-                  --==================================================================
-                  -- end
-                  --==================================================================
-
-
+            if peak_found then
+              selected_sample := samples_full(4 + min_index_pipeline(1));
+              -- Format 2 keeps the first word and signed sample in place.
+              -- Bits 19:16 of word two carry the upper four tick bits.
+              dout_height <= "01" & std_logic_vector(to_unsigned(min_index_pipeline(1), 2)) &
+                             std_logic_vector(wire_tick(27 downto 0)) &
+                             x"000" & std_logic_vector(wire_tick(31 downto 28)) &
+                             std_logic_vector(selected_sample);
+              owr_peak_height <= '1';
+              height_pending <= '1';
+              pending_minimum <= selected_sample;
+              pending_partial <= next_sum;
+              pending_tick <= wire_tick;
+            end if;
 
           when SendStrobeCheck =>
-               owr_peak_height <= '0';
-	            owr_peak_sum <= '0';
-               sumstate <= SendStrobe0;
-               counter <= counter + 1;
-               counter_64bit <= counter_64bit + 1;
-               if(sum0_stop = '1') then
-                   sumstate <= SendStrobe0;
-               else
-                   sumstate <= SendStrobe6;
-               end if;
-          when SendStrobe0 =>
-                 owr_peak_height <= '0';
-	               owr_peak_sum <= '1';
-                  dout_sum <= x"1111" & std_logic_vector(signed(minpeak(15 downto 0) ));
-                  --dout_sum <= sum0;
+            if area_has_height = '1' or height_pending = '1' then
+              sumstate <= SendStrobe0;
+            else
+              sumstate <= SendStrobe6;
+            end if;
 
-                 counter <= counter + 1;
-                 counter_64bit <= counter_64bit + 1;
-                 sumstate <= SendStrobe1;
+          when SendStrobe0 =>
+            owr_peak_sum <= '1';
+            dout_sum <= x"1111" & std_logic_vector(area_minimum);
+            sumstate <= SendStrobe1;
 
           when SendStrobe1 =>
-                 owr_peak_height <= '0';
-                  owr_peak_sum <= '1';
-                  dout_sum <= sum_pulse;
-
-                 counter <= counter + 1;
-                 counter_64bit <= counter_64bit + 1;
-                 sumstate <= SendStrobe2;
+            owr_peak_sum <= '1';
+            dout_sum <= std_logic_vector(full_area);
+            sumstate <= SendStrobe2;
 
           when SendStrobe2 =>
-                 owr_peak_height <= '0';
-                 owr_peak_sum <= '1';
-                 --dout_sum <= peak_data0_64bit; --x"0000" & std_logic_vector(signed(minpeak(15 downto 0) ));
-                 dout_sum <= sum0;
-
-                 counter <= counter + 1;
-                 counter_64bit <= counter_64bit + 1;
-                 sumstate <= SendStrobe3;
+            owr_peak_sum <= '1';
+            dout_sum <= std_logic_vector(partial_area);
+            sumstate <= SendStrobe3;
 
           when SendStrobe3 =>
-                 owr_peak_height <= '0';
-                 owr_peak_sum <= '1';
-                 dout_sum <= x"0" & std_logic_vector(to_unsigned((latch_counter0_64bit+1),28));
-
-                 counter <= counter + 1;
-                 counter_64bit <= counter_64bit + 1;
-                 sumstate <= SendStrobe4;
+            owr_peak_sum <= '1';
+            dout_sum <= std_logic_vector(maximum_tick);
+            sumstate <= SendStrobe4;
 
           when SendStrobe4 =>
-                 owr_peak_height <= '0';
-                 owr_peak_sum <= '1';
-                 dout_sum <= x"0" & std_logic_vector(to_unsigned((latch_counter1_64bit+1),28));
-
-                 counter <= counter + 1;
-                 counter_64bit <= counter_64bit + 1;
-                 sumstate <= SendStrobe5;
+            owr_peak_sum <= '1';
+            dout_sum <= std_logic_vector(begin_tick);
+            sumstate <= SendStrobe5;
 
           when SendStrobe5 =>
-                 owr_peak_sum <= '1';
-                 dout_sum <= x"0" & std_logic_vector(to_unsigned((latch_counter2_64bit+1),28));
-
-                 counter <= counter + 1;
-                 counter_64bit <= counter_64bit + 1;
-                 event_number <= event_number;
-	         sum0_stop <= '0';
-                 sumstate <= SendStrobe6;
+            owr_peak_sum <= '1';
+            dout_sum <= std_logic_vector(end_tick);
+            sumstate <= SendStrobe6;
 
           when SendStrobe6 =>
-                 owr_peak_sum <= '0';
-                 counter <= counter + 1;
-                 counter_64bit <= counter_64bit + 1;
-                 if(inwr = '1') then
-                   sumstate <= SendSum1;
-                   --wr_area <='0';
-                 else
-                   sumstate <= Idle;
-                   --wr_area <= '0';
-                 end if;
-
-
-
-
-
-      end case;
-
-    end if;  -- ending "if ( rst = '1' ) then"
-
-    end if;  -- ending: if ( clk_a'event and clk_a = '1' )
-
+            if inwr = '1' then
+              sumstate <= SendSum1;
+            else
+              sumstate <= Idle;
+            end if;
+        end case;
+      end if;
+    end if;
   end process;
-
-
 end Behavioral;

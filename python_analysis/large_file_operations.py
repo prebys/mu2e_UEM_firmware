@@ -6,10 +6,8 @@ Primary functions:
     Find a data file (or use provided filename), read it, locate events, and print a small
     uniformly-spaced sample of events showing their approximate index and timestamp (if present).
 
-This module intentionally uses the same event-finding regex as `hex_check.HexCheck` so the
-sampled indices map roughly to the events that will be parsed later. It focuses on light-weight
-inspection (timestamps + approximate offsets) and avoids constructing the full Event objects,
-so it remains reasonably fast on large files.
+Timestamp sampling uses the shared frame parser. RAW4 files require complete validation
+before sampling or splitting so a damaged tail cannot disappear from an output file.
 
 Configuration
 - Edit the variables under "USER CONFIGURATION" to run interactively from PyCharm (no CLI required).
@@ -17,17 +15,17 @@ Configuration
 
 from __future__ import annotations
 
-import logging
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Optional, List
 
-from python_analysis.dat_io import find_data_file, read_data_file
+from python_analysis.dat_io import find_data_file, read_closed_data_file
 from python_analysis.event_utils import (
+    CaptureFraming,
+    has_raw4,
     iter_event_bytes,
     parse_timestamp_and_strip,
-    split_logical_events_on_subevent_reset,
     _safe_tz,
 )
 
@@ -46,19 +44,6 @@ SPLIT_DATETIME: Optional[datetime] = datetime(2026, 3, 5, 8, 40,
                                               tzinfo=_safe_tz("America/Chicago"))
 
 # ---------------------------------------------------------------------------
-
-def _read_bytes_for_file(desired_file_path: Optional[str] = None,
-                         to_use_index_increment: int = 0) -> tuple[bytes, datetime, List[str]]:
-    """Find and read a .dat file and return the binary payload,
-    the file creation date, and headers list.
-
-    Uses existing dat_io helpers to select a file when `desired_file_path` is None.
-    """
-    dir_name = os.path.dirname(os.path.realpath(__file__))
-    file_name = find_data_file(desired_file_path, to_use_index_increment)
-    payload, file_creation_date, headers = read_data_file(dir_name, file_name)
-    return payload, file_creation_date, headers
-
 
 def extract_event_timestamps_from_bytes(data: bytes) -> List[Optional[datetime]]:
     """Scan the provided byte payload for events and return a list of timestamps or None for each
@@ -90,8 +75,14 @@ def sample_event_timestamps(desired_file_path: Optional[str] = None,
       to_use_index_increment: passed through to `find_data_file` to select older files.
     """
     print(f"Scanning for events in file (matching '{desired_file_path or ''}')...")
-    data, creation_date, headers = _read_bytes_for_file(desired_file_path, to_use_index_increment)
-    timestamps = extract_event_timestamps_from_bytes(data)
+    dir_name = os.path.dirname(os.path.realpath(__file__))
+    file_name = find_data_file(desired_file_path, to_use_index_increment)
+    capture = read_closed_data_file(dir_name, file_name)
+    if capture.settings.raw4 or has_raw4(capture.payload):
+        timestamps = [event.timestamp for _, event, _ in
+                      capture.settings.decoded_events(capture.payload, 0, CaptureFraming())]
+    else:
+        timestamps = extract_event_timestamps_from_bytes(capture.payload)
     n_events = len(timestamps)
     if n_events == 0:
         print("No events found in file.")
@@ -107,7 +98,7 @@ def sample_event_timestamps(desired_file_path: Optional[str] = None,
     else:
         chosen = [int(round(i * (n_events - 1) / (samples - 1))) for i in range(samples)]
 
-    print(f"Found {n_events} events in file created {creation_date.isoformat()} with {len(headers)} headers.")
+    print(f"Found {n_events} events in file created {capture.created.isoformat()} with {len(capture.headers)} headers.")
     for i, idx in enumerate(chosen):
         ts = timestamps[idx]
         ts_str = ts.isoformat() if ts is not None else "<no timestamp>"
@@ -142,43 +133,38 @@ def _timestamp_for_output_name(first_event_bytes: bytes, fallback_dt: datetime) 
     return ts.strftime('%Y.%m.%d_%H.%M.%S')
 
 
-def _collect_nonempty_logical_events(data: bytes) -> list[bytes]:
-    """Split raw events into logical events and drop ones that contain no raw/peak data."""
-    from python_analysis.hex_check_classes import Event
-
+def _collect_split_events(capture) -> list[bytes]:
+    """Keep empty RAW4 acquisitions, including their descriptor and packet serial."""
     logical_events: list[bytes] = []
     skipped_empty = 0
-    for raw_event_idx, raw_event_bytes in enumerate(iter_event_bytes(data), start=1):
-        for logical_event_bytes in split_logical_events_on_subevent_reset(raw_event_bytes):
-            event = Event(raw_event_idx, logical_event_bytes, verbosity=logging.INFO)
-            if event.empty_event:
-                skipped_empty += 1
-                continue
-            logical_events.append(logical_event_bytes)
+    framing = CaptureFraming()
+    for frame, event, _ in capture.settings.decoded_events(capture.payload, 0, framing):
+        if event.empty_event and not event.raw4:
+            skipped_empty += 1
+            continue
+        logical_events.append(frame)
+    if framing.recovered:
+        raise ValueError("Cannot split acquisitions with synthesized framing")
 
     if skipped_empty:
         print(f"Skipped {skipped_empty} empty logical events while splitting.")
     return logical_events
 
 
-def _write_dat_file(data_dir: str, filename: str, headers: List[str], payload: bytes) -> str:
+def _write_dat_file(data_dir: str, filename: str, header_bytes: bytes, payload: bytes) -> str:
     """Write headers and binary payload to a .dat file in data_dir. Returns full path."""
     path = os.path.join(data_dir, filename)
     # ensure directory exists
     os.makedirs(data_dir, exist_ok=True)
-    with open(path, 'wb') as f:
-        # write headers followed by newline
-        for h in headers:
-            # headers in read_data_file were stored without trailing newline
-            f.write((h + '\n').encode('utf-8'))
-        if payload:
-            f.write(payload)
+    with open(path, 'xb') as f:
+        f.write(header_bytes)
+        f.write(payload)
     return path
 
 
 def _write_split_files(file_name: str,
                        file_creation_date: datetime,
-                       headers: List[str],
+                       header_bytes: bytes,
                        events: list[bytes],
                        split_event: int,
                        data_dir: str,
@@ -197,7 +183,7 @@ def _write_split_files(file_name: str,
     second_payload = b''.join(second_parts)
     print(f"[3/4] Split at event {split_event} of {n_events}. Building output payloads...")
 
-    base_stem = _base_name_through_capture_datetime(file_name)
+    base_stem = _base_name_through_capture_datetime(os.path.basename(file_name))
     _, ext = os.path.splitext(file_name)
     first_date_str = _timestamp_for_output_name(first_parts[0], file_creation_date)
     second_date_str = _timestamp_for_output_name(second_parts[0], file_creation_date)
@@ -206,14 +192,14 @@ def _write_split_files(file_name: str,
 
     out_dir = out_dir or data_dir
     first_name = _unique_filename(out_dir, first_desired)
+    first_path = _write_dat_file(out_dir, first_name, header_bytes, first_payload)
+    # Two adjacent captures can start in the same second.
     second_name = _unique_filename(out_dir, second_desired)
-
-    first_path = _write_dat_file(out_dir, first_name, headers, first_payload)
-    second_path = _write_dat_file(out_dir, second_name, headers, second_payload)
+    second_path = _write_dat_file(out_dir, second_name, header_bytes, second_payload)
     print("[4/4] Finished writing split files.")
 
-    print(f"Wrote first file with {split_event} non-empty logical events: {first_path}")
-    print(f"Wrote second file with {n_events - split_event} non-empty logical events: {second_path}")
+    print(f"Wrote first file with {split_event} logical events: {first_path}")
+    print(f"Wrote second file with {n_events - split_event} logical events: {second_path}")
     return first_path, second_path
 
 
@@ -221,12 +207,12 @@ def split_dat_file_by_event(desired_file_path: Optional[str] = None,
                             split_event: int = 1000,
                             to_use_index_increment: int = 0,
                             out_dir: Optional[str] = None) -> tuple[str, str]:
-    """Split a .dat file into two files at non-empty logical event index `split_event` (1-based).
+    """Split a .dat file into two files at logical event index `split_event` (1-based).
 
-    - `split_event` is 1-based: split_event=1 means first file contains first non-empty logical event,
+    - `split_event` is 1-based: split_event=1 means first file contains the first retained event,
       second contains the remainder.
     - The function copies the textual headers to both output files.
-    - Raw regex events are first split on subevent-number resets, then empty logical events are removed.
+    - RAW4 preserves all framed events. Historical files omit empty logical events.
 
     Returns (first_path, second_path).
     """
@@ -235,13 +221,13 @@ def split_dat_file_by_event(desired_file_path: Optional[str] = None,
     data_dir = os.path.join(dir_name, "..", "socketudp", "data")
     file_name = find_data_file(desired_file_path, to_use_index_increment)
     print(f"[1/4] Loading source file {file_name}...")
-    data, file_creation_date, headers = read_data_file(dir_name, file_name)
+    capture = read_closed_data_file(dir_name, file_name)
 
-    print("[2/4] Collecting non-empty logical events...")
-    events = _collect_nonempty_logical_events(data)
+    print("[2/4] Collecting logical events...")
+    events = _collect_split_events(capture)
     return _write_split_files(file_name=file_name,
-                              file_creation_date=file_creation_date,
-                              headers=headers,
+                              file_creation_date=capture.created,
+                              header_bytes=capture.header_bytes,
                               events=events,
                               split_event=split_event,
                               data_dir=data_dir,
@@ -264,10 +250,10 @@ def split_dat_file_by_datetime(desired_file_path: Optional[str] = None,
     data_dir = os.path.join(dir_name, "..", "socketudp", "data")
     file_name = find_data_file(desired_file_path, to_use_index_increment)
     print(f"[1/4] Loading source file {file_name}...")
-    data, file_creation_date, headers = read_data_file(dir_name, file_name)
+    capture = read_closed_data_file(dir_name, file_name)
 
-    print("[2/4] Collecting non-empty logical events...")
-    events = _collect_nonempty_logical_events(data)
+    print("[2/4] Collecting logical events...")
+    events = _collect_split_events(capture)
     if not events:
         raise ValueError("No non-empty logical events found in source file.")
 
@@ -283,8 +269,8 @@ def split_dat_file_by_datetime(desired_file_path: Optional[str] = None,
 
     print(f"[4/4] Found split point at event index {split_index}. Writing split files...")
     return _write_split_files(file_name=file_name,
-                              file_creation_date=file_creation_date,
-                              headers=headers,
+                              file_creation_date=capture.created,
+                              header_bytes=capture.header_bytes,
                               events=events,
                               split_event=split_index,
                               data_dir=data_dir,

@@ -22,6 +22,8 @@ library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 
+-- Single-clock packet FIFO. Both clock inputs must be gmii_clk, as wired
+-- in gbe_interface. Retirement and reservation use the same clock edge.
 entity gbe_stream_buffer is
   port (
     rst : in std_logic;
@@ -29,9 +31,10 @@ entity gbe_stream_buffer is
     wen_a : in std_logic;
     din_a : in std_logic_vector(31 downto 0);
     strobe_a : in std_logic;
-    
+    cancel_a : in std_logic := '0';
+
     busy : out std_logic;
-    
+
     clk_b : in std_logic;
     dv_b : out std_logic;
     dout_b : out std_logic_vector(7 downto 0);
@@ -79,74 +82,46 @@ architecture Behavioral of gbe_stream_buffer is
   );
   end component;
 
-  constant buffer_size : integer := 65536;
-  
-  constant pkt_buffer_size : integer := 512;
-
+  constant buffer_size : positive := 65536;  -- 256 KiB, one word reserved
+  constant pkt_buffer_size : positive := 512;
   constant addr_width : natural := nbits(buffer_size);
   constant pkt_addr_width : natural := nbits(pkt_buffer_size);
 
-  signal words_free : unsigned(addr_width-1 downto 0) := ( others => '1' );
-  signal sum : std_logic_vector(15 downto 0) := ( others => '0' );
-  signal len : std_logic_vector(15 downto 0) := ( others => '0' );
+  -- ceil(5% of 65536) = 3277 words. The 2048-word start margin is
+  -- independent of the protocol ceiling. IPv4 total length uses 13 bits
+  -- including 20 IP and 8 UDP header bytes, leaving 2040 aligned words.
+  constant reserve_words : positive := (buffer_size * 5 + 99) / 100;
+  constant start_words : positive := reserve_words + 8192 / 4;
+  constant payload_words : positive := (2**13 - 1 - 28) / 4;
+  -- A 9-bit maximal LFSR repeats every 511 advances. Keep equality empty.
+  constant max_queued : positive := pkt_buffer_size - 2;
+
+  signal words_free : unsigned(addr_width-1 downto 0) := (others => '1');
+  signal queued : unsigned(pkt_addr_width-1 downto 0) := (others => '0');
+  signal packet_words : unsigned(10 downto 0) := (others => '0');
+  signal sum : unsigned(15 downto 0) := (others => '0');
+  signal lost_packets : unsigned(15 downto 0) := (others => '0');
+  signal last_strobe, discard, packet_ready : std_logic := '0';
+  signal packet_end, pkt_ram_we, pkt_ram_re, accept_word : std_logic;
+  signal ram_we : std_logic := '0';
+  signal ram_addr : unsigned(addr_width-1 downto 0);
+  signal ram_data : std_logic_vector(31 downto 0);
+
   type ram_type is array(buffer_size-1 downto 0) of std_logic_vector(31 downto 0);
   type pkt_ram_type is array(pkt_buffer_size-1 downto 0) of std_logic_vector(31 downto 0);
   signal ram : ram_type;
   signal pkt_ram : pkt_ram_type;
-  signal packet_data : std_logic_vector(31 downto 0);
+  signal packet_data, read_data : std_logic_vector(31 downto 0);
 
   attribute syn_ramstyle : string;
   attribute syn_ramstyle of ram : signal is "no_rw_check";
   attribute syn_ramstyle of pkt_ram : signal is "no_rw_check";
 
-  signal waddr : std_logic_vector(addr_width-1 downto 0);
-  signal raddr : std_logic_vector(addr_width-1 downto 0);
-  signal saddr : unsigned(1 downto 0);
-  signal pkt_waddr : std_logic_vector(pkt_addr_width-1 downto 0);
-  signal pkt_raddr : std_logic_vector(pkt_addr_width-1 downto 0);
-  signal read_data : std_logic_vector(31 downto 0);
-  signal count : unsigned(15 downto 0) := ( others => '0' );
-  signal minus : unsigned(15 downto 0) := ( others => '0' );
-  signal subtracted : std_logic := '0';
-  signal last_strobe : std_logic := '0';
-  signal read_enable : std_logic;
-  signal pkt_ram_we : std_logic;
-  signal pkt_ram_re : std_logic;
-  signal ram_we : std_logic;
-
-  signal gated_wen_a : std_logic;
-  signal clogged : std_logic := '0';
-  signal lost_packets : unsigned(15 downto 0) := ( others => '0' );
-
+  signal waddr, packet_start, raddr : unsigned(addr_width-1 downto 0) := (others => '0');
+  signal saddr : unsigned(1 downto 0) := (others => '0');
+  signal pkt_waddr, pkt_raddr : std_logic_vector(pkt_addr_width-1 downto 0);
+  signal count : unsigned(15 downto 0) := (others => '0');
 begin
-
---
---  Use Galois LFSR for read and write pointers for fast address increment
---
-
-  waddr_imp : lfsr_n
-  generic map (
-    width => addr_width
-  )
-  port map (
-    rst => rst,
-    clk => clk_a,
-    en => gated_wen_a,
-    dout => waddr,
-    prev => open
-  );
-
-  raddr_imp : lfsr_n
-  generic map (
-    width => addr_width
-  )
-  port map (
-    rst => rst,
-    clk => clk_b,
-    en => read_enable,
-    dout => raddr,
-    prev => open
-  );
 
   pkt_waddr_imp : lfsr_n
   generic map (
@@ -172,21 +147,29 @@ begin
     prev => open
   );
 
---
---  Infer dual port RAM for data
---
-
-  process ( clk_a ) begin
-    if ( clk_a'event and clk_a = '1' ) then
-      if ( ram_we = '1' ) then
-        ram(to_integer(unsigned(waddr))) <= din_a;
+  -- Keep capacity checks off the high-fanout RAM write enable. Charge
+  -- each accepted word immediately. The last write reaches RAM no later
+  -- than the separate strobe that publishes the descriptor.
+  process (clk_a)
+  begin
+    if rising_edge(clk_a) then
+      ram_we <= accept_word;
+      ram_addr <= waddr;
+      ram_data <= din_a;
+      if ram_we = '1' then
+        ram(to_integer(ram_addr)) <= ram_data;
       end if;
     end if;
   end process;
 
-  process ( clk_b ) begin
-    if ( clk_b'event and clk_b = '1' ) then
-      read_data <= ram(to_integer(unsigned(raddr)));
+  process (clk_b)
+  begin
+    if rising_edge(clk_b) then
+      -- The first read primes the RAM. Hold the last byte of a word
+      -- if the consumer pauses after advancing raddr.
+      if rden_b = '1' then
+        read_data <= ram(to_integer(raddr));
+      end if;
     end if;
   end process;
 
@@ -197,7 +180,8 @@ begin
   process ( clk_a ) begin
     if ( clk_a'event and clk_a = '1' ) then
       if ( pkt_ram_we = '1' ) then
-        pkt_ram(to_integer(unsigned(pkt_waddr))) <= len & sum;
+        pkt_ram(to_integer(unsigned(pkt_waddr))) <=
+          "000" & std_logic_vector(packet_words) & "00" & std_logic_vector(sum);
       end if;
     end if;
   end process;
@@ -208,127 +192,128 @@ begin
     end if;
   end process;
 
---
---  Write process
---
-  --busy <= clogged;
-  process ( rst, clk_a )
+  -- A packet ends with a separate strobe. The next subevent may start
+  -- on that very edge, so include the descriptor still being committed.
+  -- The free count already includes every previous write. Even allowing
+  -- two in-flight words, 5325 - 2 - 2040 = 3283, above the hard reserve.
+  packet_end <= strobe_a and not last_strobe;
+  busy <= '1' when rst = '1' or words_free < start_words or
+                   queued >= max_queued or (queued = max_queued-1 and packet_end = '1')
+          else '0';
+
+  -- A producer ignoring busy or violating framing must never publish
+  -- a prefix or leave unreferenced words in front of a future packet.
+  accept_word <= '1' when rst = '0' and cancel_a = '0' and wen_a = '1' and strobe_a = '0' and
+                     discard = '0' and packet_words < payload_words and
+                     words_free > reserve_words and queued < max_queued else '0';
+  pkt_ram_we <= '1' when rst = '0' and packet_end = '1' and wen_a = '0' and
+                         discard = '0' and packet_words /= 0 and queued < max_queued else '0';
+
+  process (clk_a)
     variable new_sum : unsigned(18 downto 0);
-    variable new_len : unsigned(15 downto 0);
-    variable empty : unsigned(words_free'left downto 0);
-    variable add : unsigned(0 downto 0);
-    variable subtract : unsigned(15 downto 0);
+    variable available : unsigned(words_free'range);
   begin
-    if ( clk_a'event and clk_a = '1' ) then
-      if ( rst = '1' ) then
-        sum <= ( others => '0' );
-        len <= ( others => '0' );
-        words_free <= ( others => '1' );
-        lost_packets <= ( others => '0' );
+    if rising_edge(clk_a) then
+      if rst = '1' then
+        words_free <= (others => '1');
+        queued <= (others => '0');
+        packet_words <= (others => '0');
+        sum <= (others => '0');
+        waddr <= (others => '0');
+        packet_start <= (others => '0');
+        last_strobe <= '0';
+        discard <= '0';
+        lost_packets <= (others => '0');
       else
-        empty := words_free;
-        add := "0";
-        if ( gated_wen_a = '1' ) then
-          new_sum := "000" & unsigned(sum);
+        last_strobe <= strobe_a;
+
+        -- Only the actual descriptor advances change the population.
+        -- The synchronous RAM still holds the retiring descriptor here.
+        if pkt_ram_we = '1' and pkt_ram_re = '0' then
+          queued <= queued + 1;
+        elsif pkt_ram_we = '0' and pkt_ram_re = '1' then
+          queued <= queued - 1;
+        end if;
+        available := words_free;
+        if pkt_ram_re = '1' then
+          available := available + unsigned(packet_data(31 downto 18));
+        end if;
+
+        if packet_end = '1' or cancel_a = '1' then
+          if pkt_ram_we = '1' then
+            packet_start <= waddr;
+          elsif packet_end = '1' or packet_words /= 0 or discard = '1' or wen_a = '1' then
+            -- Count a rejected strobe or a canceled partial packet once.
+            -- An idle reset must not affect committed descriptors or losses.
+            waddr <= packet_start;
+            available := available + packet_words;
+            if lost_packets /= x"ffff" then
+              lost_packets <= lost_packets + 1;
+            end if;
+          end if;
+          packet_words <= (others => '0');
+          sum <= (others => '0');
+          discard <= '0';
+        elsif accept_word = '1' then
+          waddr <= waddr + 1;
+          available := available - 1;
+          packet_words <= packet_words + 1;
+          new_sum := "000" & sum;
           new_sum := new_sum + unsigned(htons(din_a(15 downto 0)));
           new_sum := new_sum + unsigned(htons(din_a(31 downto 16)));
-          new_sum := "000" & new_sum(15 downto 0) + new_sum(18 downto 16);
-          new_sum := "000" & new_sum(15 downto 0) + new_sum(18 downto 16);
-          new_len:= unsigned(len)+4;
-          sum <= std_logic_vector(new_sum(15 downto 0));
-          len <= std_logic_vector(new_len);
-          add := "1";
+          new_sum := ("000" & new_sum(15 downto 0)) + new_sum(18 downto 16);
+          new_sum := ("000" & new_sum(15 downto 0)) + new_sum(18 downto 16);
+          sum <= new_sum(15 downto 0);
+        elsif wen_a = '1' then
+          discard <= '1';
         end if;
-        if ( subtracted = '0' and minus /= x"0000" ) then
-          subtract := minus;
-          subtracted <= '1';
-        elsif ( minus = x"0000" ) then
-          subtracted <= '0';
-          subtract := ( others => '0' );
-        else
-          subtract := ( others => '0' );
-        end if;
-        empty := empty - add + subtract;
-        words_free <= empty;
-      end if;
-
-      if ( pkt_ram_we = '1' ) then
-        sum <= ( others => '0' );
-        len <= ( others => '0' );
-      end if;
-      free <= std_logic_vector(words_free);
-      last_strobe <= strobe_a;
-
-      if ( words_free(words_free'left) = '0') then --  and words_free(14) = '0' and  words_free(13) = '0'  ) then
-          busy <= '1';
-      else
-          busy <= '0';
-      end if;
-      
-      if ( last_strobe = '0' and strobe_a = '1' ) then
-        if ( words_free(words_free'left) = '0' ) then
-          clogged <= '1';          
-          if ( lost_packets /= x"ffff" ) then
-            lost_packets <= lost_packets + 1;
-          end if;
-        else
-          clogged <= '0';
-        end if;
+        words_free <= available;
       end if;
     end if;
   end process;
 
-  process ( clk_b ) begin
-    if ( clk_b'event and clk_b = '1' ) then
-      if ( rst = '1' ) then
-        dv_b <= '0';
-        saddr <= "00";
-        strobe_b <= '0';
-        pkt_ram_re <= '0';
+  process (clk_b)
+  begin
+    if rising_edge(clk_b) then
+      strobe_b <= '0';
+      pkt_ram_re <= '0';
+      if rst = '1' then
+        packet_ready <= '0';
+        raddr <= (others => '0');
+        saddr <= (others => '0');
+        count <= (others => '0');
       else
-        if ( pkt_waddr /= pkt_raddr ) then
-          dv_b <= '1';
+        -- Wait for the synchronous descriptor RAM after advancing the
+        -- read pointer. A held read request must not replay the old length.
+        if pkt_waddr /= pkt_raddr and pkt_ram_re = '0' then
+          packet_ready <= '1';
         else
-          dv_b <= '0';
+          packet_ready <= '0';
         end if;
-        if ( rden_b = '1' ) then
-          if ( subtracted = '1' ) then
-            minus <= ( others => '0' );
-          end if;
-          if ( to_integer(count) = 0 ) then
-            strobe_b <= '0';
-            pkt_ram_re <= '0';
+        if rden_b = '1' and packet_ready = '1' then
+          if count = 0 then
             count <= unsigned(packet_data(31 downto 16));
             saddr <= "00";
           else
             count <= count - 1;
             saddr <= saddr + 1;
-            if ( to_integer(count) = 1 ) then
+            if saddr = "10" then
+              raddr <= raddr + 1;
+            end if;
+            if count = 1 then
+              packet_ready <= '0';
               strobe_b <= '1';
               pkt_ram_re <= '1';
-              if ( subtracted = '0' ) then
-                minus <= unsigned(packet_data(31 downto 16)) / 4;
-              end if;
-            elsif ( to_integer(count) /= 0 ) then
-              strobe_b <= '0';
-              pkt_ram_re <= '0';
             end if;
           end if;
-        else
-          strobe_b <= '0';
-          pkt_ram_re <= '0';
-          saddr <= "00";
         end if;
       end if;
     end if;
   end process;
 
-  gated_wen_a <= wen_a when clogged = '0' else '0';
-  ram_we <= gated_wen_a;
+  dv_b <= packet_ready;
+  free <= std_logic_vector(words_free);
   lost <= std_logic_vector(lost_packets);
-
-  pkt_ram_we <= not clogged when strobe_a = '1' and last_strobe = '0' else '0';
-  read_enable <= '1' when rden_b = '1' and saddr = "10" else '0';
 
   dout_b <= read_data(7 downto 0) when saddr = "00" else
             read_data(15 downto 8) when saddr = "01" else

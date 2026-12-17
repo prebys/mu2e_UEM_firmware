@@ -152,6 +152,8 @@ typedef struct {
 #define FMC228_ADC0_SYNC         (*(volatile unsigned int *)(0xcf000028))
 #define FMC228_ADC1_SYNC         (*(volatile unsigned int *)(0xcf00002c))
 
+#define UEM_IDENTITY            ((volatile const unsigned int *)0xcf0000a8)
+
 #define FMC228_BUFFER_CH0       (*(volatile unsigned int *)(0xcf000080))
 #define FMC228_BUFFER_CH1       (*(volatile unsigned int *)(0xcf000084))
 #define FMC228_BUFFER_CH2       (*(volatile unsigned int *)(0xcf000088))
@@ -253,18 +255,103 @@ int cmd_peek(int argc,const char **argv) {
   return 0;
 }
 
+/* Validate the whole hexadecimal token before a checked setting write. */
+static int parse_gate(const char *word, unsigned int *result) {
+  const char *p = word;
+  unsigned int value = 0;
+  if (!*p) return 0;
+  while (*p) {
+    unsigned int ch = *p++;
+    if (!_ishexdigit(ch) || value > 0x0fffffff) return 0;
+    value = (value << 4) | (ch <= '9' ? ch - '0' : (ch | 32) - 'a' + 10);
+  }
+  *result = value;
+  return 1;
+}
+
+static int checked_setting(unsigned int addr) {
+  return ((addr >= 0xcf000030 && addr <= 0xcf000058 && (addr & 3) == 0) ||
+          addr == 0xcf000078 || addr == 0xcf00009c || addr == 0xcf0000a0) &&
+         UEM_IDENTITY[0] == 0x55454d31 && (UEM_IDENTITY[4] & 0x20);
+}
+
 int cmd_poke(int argc,const char **argv) {
-  unsigned int addr, data;
-  if ( argc != 3 ) return 1;
+  unsigned int addr, before, data, after, expected, status, i;
+  int checked;
+  if (argc != 3) return 1;
   addr = _atoh(argv[1]);
+  checked = checked_setting(addr);
+  if (addr == 0xcf000044) {
+    if (!parse_gate(argv[2], &data)) {
+      _puts("Invalid hexadecimal gate value. Setting unchanged.\n\r");
+      return 1;
+    }
+    if (data > 300000000) {
+      /* Only send an excessive write to hardware advertising the
+       * interlock. This sets the sticky bit even for console users. */
+      if (UEM_IDENTITY[0] == 0x55454d31 && (UEM_IDENTITY[4] & 0x10)) {
+        *((volatile unsigned int *)addr) = data;
+      }
+      _puts("Gate exceeds 300000000 ticks. Readback ");
+      _print_hex_long(*((volatile unsigned int *)addr));
+      _puts("\n\r");
+      return 1;
+    }
+  } else if (checked) {
+    if (!parse_gate(argv[2], &data)) {
+      _puts("Invalid hexadecimal value. Setting unchanged.\n\r");
+      return 1;
+    }
+  } else {
+    data = _atoh(argv[2]);
+  }
+  before = *((volatile unsigned int *)addr);
+  *((volatile unsigned int *)addr) = data;
+  if (checked) {
+    /* cf0000bc is immediately after the five read-only identity words.
+     * A single pending transfer is bounded here even if the ADC clock stops.
+     * Bit 5 describes this write independently of sticky errors 0..2. */
+    for (i=0; i<4096; ++i) {
+      status = UEM_IDENTITY[5];
+      if (!(status & 8)) break;
+    }
+    if (status & 8) {
+      _puts("Settings acknowledgement timeout. Check clocks and readback.\n\r");
+      return 1;
+    }
+    if (status & 0x20) {
+      _puts("Setting rejected. Check range and retry at idle. Status ");
+      _print_hex_long(status);
+      _puts("\n\r");
+      return 1;
+    }
+    after = *((volatile unsigned int *)addr);
+    expected = data;
+    if (addr == 0xcf00009c) expected |= 0x52410000;
+    if (addr == 0xcf000038 && ((before | data) & 0x80000000)) {
+      /* An explicit recovery edge changes only the reset bit. */
+      expected = (data & 0x80000000) | (before & 0x7fffffff);
+    }
+    if (after != expected) {
+      _puts("Setting readback differs. Readback ");
+      _print_hex_long(after);
+      _puts("\n\r");
+      return 1;
+    }
+  } else if (addr == 0xcf000044) {
+    after = *((volatile unsigned int *)addr);
+    if (after != data) {
+      _puts("Gate write rejected. Readback ");
+      _print_hex_long(after);
+      _puts("\n\r");
+      return 1;
+    }
+  }
   _print_hex_long(addr);
   _puts(" = ");
-  data = *((volatile unsigned int *)addr);
-  _print_hex_long(data);
+  _print_hex_long(before);
   _puts(" <-- ");
-  data = _atoh(argv[2]);
   _print_hex_long(data);
-  *((volatile unsigned int *)addr) = data;
   _puts("\n\r");
   return 0;
 }
@@ -357,83 +444,71 @@ int cmd_freq(int argc,const char **argv) {
   return 0;
 }
 
+/* MUX0 preserves the board timing routes. MUX1 routes PLLCLKA (port 4)
+ * to FMC0 CLK2 (port 10) for the carrier 10 MHz reference. */
+static const unsigned int mux_rows[2][4] = {
+  { 0x0000408b, 0x00000000, 0x40818840, 0x40404088 },
+  { 0x8d8c0040, 0x00000040, 0x00840000, 0x00804040 }
+};
+
+static int wait_mux_i2c(unsigned int *status) {
+  unsigned int start = AMC502_CLOCK_TIME;
+  do {
+    *status = AMC502_I2C;
+    if ( (*status & 0x80000000) == 0 ) return 0;
+  } while ( AMC502_CLOCK_TIME - start < 2 );
+  _puts("\r\nClock MUX I2C timeout.\r\n");
+  return 1;
+}
+
+static int mux_i2c_operation(unsigned int operation) {
+  unsigned int status;
+  AMC502_I2C = operation;
+  if ( wait_mux_i2c(&status) ) return 1;
+  if ( status & 0x40000000 ) {
+    _printf("\r\nClock MUX I2C NACK for %04x.\r\n",operation);
+    return 1;
+  }
+  return 0;
+}
+
+static int setup_mux(int mask) {
+  const int mux_bits[2] = { bit_mux0, bit_mux1 };
+  unsigned int status, word;
+  int mux, i, j, mismatch;
+
+  if ( wait_mux_i2c(&status) ) return 1;
+  for ( mux=0; mux<2; mux++ ) {
+    if ( !(mask & mux_bits[mux]) ) continue;
+    for ( i=0; i<4; i++ ) AMC502_I2C_WBUF[i] = mux_rows[mux][i];
+    if ( mux_i2c_operation(0x10b0 + 2*mux) ||
+         mux_i2c_operation(0x10b1 + 2*mux) ) return 1;
+
+    _printf("\r\nMUX%d =",mux);
+    mismatch = 0;
+    for ( i=0; i<4; i++ ) {
+      word = AMC502_I2C_RBUF[i];
+      mismatch |= word != mux_rows[mux][i];
+      for ( j=0; j<4; j++ ) {
+        _putch(' ');
+        _print_hex_byte((word >> (8*j)) & 0xff);
+      }
+    }
+    if ( mismatch ) {
+      _printf("\r\nMUX%d readback mismatch.\r\n",mux);
+      return 1;
+    }
+  }
+  _puts("\r\nClock MUX verified.\r\n");
+  return 0;
+}
+
 int setup_everything(int mask) {
-  unsigned char *p;
   unsigned int word, word1;
   int i, j, lock, nlock;
 
-  if ( mask&bit_mux0 ) {
-    _puts("\r\nSet up 8V54816A clock MUX...");
-    while ( (AMC502_I2C&0x80000000) );
-
-//
-//  output port 0 (TCLKA) <-- port 8 (FPCLKE)
-//  input port 1 (TCLKB)
-//  input port 2 (TCLKC)
-//  input port 3 (TCLKD)
-//  input port 4 (unused - FPCLKA)
-//  input port 5 (unused - FPCLKB)
-//  input port 6 (unused - FPCLKC)
-//  input port 7 (unused - FPCLKD)
-//  input port 8 (FPCLKE - 10 MHz clock)
-//  output port 9 (FPCLKF) <-- port 8 (FPCLKE)
-//  output port 10 (FPCLKG) <-- port 1 (TCLKB)
-//  input port 11 (FPCLKH) <-- clk/trig
-//  output port 12 (FMCEXPA) <-- port 8 (FPCLKE)
-//  input port 13 (FMCEXPB)
-//  input port 14 (FMCEXPC)
-//  input port 15 (FMCEXPD)
-//
-    AMC502_I2C_WBUF[0] = 0x0000408b;
-    AMC502_I2C_WBUF[1] = 0x00000000;
-    AMC502_I2C_WBUF[2] = 0x40818840;
-    AMC502_I2C_WBUF[3] = 0x40404088;
-  
-    AMC502_I2C = 0x10b0;
-    for ( j=0; j<20; j++ );
-  }
-  if ( mask&bit_mux1 ) {
-    while ( (AMC502_I2C&0x80000000) );
-
-    AMC502_I2C_WBUF[0] = 0x8d8c0040; // Port 0 is input (FMCEXPA)
-                                           // Port 12 --> Port 2 (FMCEXPC)
-                                           // Port 13 --> Port 3 (FMCEXPD)
-    AMC502_I2C_WBUF[1] = 0;
-    AMC502_I2C_WBUF[2] = 0;
-    AMC502_I2C_WBUF[3] = 0x00804040; // Port 12 is input (FMC1_CLK0_M2C)
-                                           // Port 13 is input (FMC1_CLK1_M2C)
-                                           // Port 14 is output (FMC1_CLK2_BIDIR) mapped to input port 0
-                                           // Port 15 is input (FMC1_CLK3_BIDIR) (unused)
-
-    AMC502_I2C = 0x10b2;
-    for ( j=0; j<20; j++ );
-  }
-
-  if ( mask&bit_mux0 ) {
-    while ( (AMC502_I2C&0x80000000) );
-
-    AMC502_I2C = 0x10b1;
-    for ( j=0; j<20; j++ );
-    while ( (AMC502_I2C&0x80000000) );
-    _puts("\r\nMUX0 =");
-    p = (unsigned char *)AMC502_I2C_RBUF;
-    for ( i=0; i<16; i++ ) {
-      _putch(' ');
-      _print_hex_byte(p[i]);
-    }
-  }
-  if ( mask&bit_mux1 ) {
-    while ( (AMC502_I2C&0x80000000) );
-    AMC502_I2C = 0x10b3;
-    for ( j=0; j<20; j++ );
-    while ( (AMC502_I2C&0x80000000) );
-    _puts("\r\nMUX1 =");
-    p = (unsigned char *)AMC502_I2C_RBUF;
-    for ( i=0; i<16; i++ ) {
-      _putch(' ');
-      _print_hex_byte(p[i]);
-    }
-  }
+  if ( (mask & (bit_mux0|bit_mux1)) && setup_mux(mask) ) return 1;
+  if ( !(mask & (bit_lmk|bit_hmc|bit_adc0|bit_adc1)) ) return 0;
 
   FMC228_CSR |= 0x120;   //  Turn on the HMC835 PLL device
 
@@ -668,6 +743,9 @@ int cmd_setup(int argc,const char **argv) {
     return 1;
   }
   
+  if ( _strcmp(argv[1],"mux") == 0 ) {
+    bit_mask = bit_mux0|bit_mux1;
+  }
   if ( _strcmp(argv[1],"mux0") == 0 ) {
     bit_mask |= bit_mux0;
   }
@@ -689,7 +767,7 @@ int cmd_setup(int argc,const char **argv) {
   if ( _strcmp(argv[1],"all") == 0 ) {
     bit_mask = bit_mux0|bit_mux1|bit_lmk|bit_hmc|bit_adc0|bit_adc1;
   }
-  return setup_everything(bit_mask);
+  return bit_mask ? setup_everything(bit_mask) : 1;
 }
 
 int cmd_ip(int argc,const char **argv) {
@@ -824,11 +902,15 @@ int cmd_stream(int argc,const char **argv) {
   unsigned short dport = 0;
   unsigned short sport = 0;
   unsigned int daddr = 0;
+  unsigned int state = IOBUS_GBE_STREAMPKT_CSR;
   if ( argc == 1 ) {
     _print_ip_addr(IOBUS_GBE_STREAMPKT_DADDR);
     sport = IOBUS_GBE_STREAMPKT_PORTS>>16;
     dport = IOBUS_GBE_STREAMPKT_PORTS&0xffff;
-    _printf(" %d-->%d %s\n\r", sport, dport, (IOBUS_GBE_STREAMPKT_CSR&0x10000)?"on":"off" );
+    _printf(" %d-->%d %s\n\r", sport, dport, (state & 0x00010000) ? "on" : "off");
+    if (state & 0x00400000) _puts("Stream start pending.\n\r");
+    if (state & 0x00800000) _puts("Stream stop pending.\n\r");
+    if (state & 0x00200000) _puts("Stream command rejected. Retry at idle.\n\r");
     return 0;
   }
   for ( iarg=1; iarg<argc; iarg++ ) {
@@ -846,20 +928,27 @@ int cmd_stream(int argc,const char **argv) {
         if ( iarg < argc ) {
           dport = _atoi(argv[iarg]);
           if ( dport == 0 ) return 1;
-          sport = _nextport();
         }
       }
     }
   }
-  if ( daddr != 0 ) {
-    IOBUS_GBE_STREAMPKT_DADDR = daddr;
+  /* Address-bearing off is also used by setup to provision an idle link.
+   * Never rotate the source port or rewrite an open stream's endpoint. */
+  if (state & 0x00010000) {
+    if ((daddr && daddr != IOBUS_GBE_STREAMPKT_DADDR) ||
+        (dport && dport != (IOBUS_GBE_STREAMPKT_PORTS & 0xffff)) ||
+        ((state & 0x00800000) && mask == 0x00010000)) {
+      _puts("Stream change rejected. Retry at idle.\n\r");
+      return 1;
+    }
+  } else {
+    if (daddr) IOBUS_GBE_STREAMPKT_DADDR = daddr;
+    if (dport) {
+      sport = _nextport();
+      IOBUS_GBE_STREAMPKT_PORTS = ((unsigned int)sport << 16) | dport;
+    }
   }
-  if ( dport != 0 ) {
-    IOBUS_GBE_STREAMPKT_PORTS = (sport<<16)|dport;
-  }
-  if ( mask != 0xffffffff ) {
-    IOBUS_GBE_STREAMPKT_CSR = mask;
-  }
+  if (mask != 0xffffffff) IOBUS_GBE_STREAMPKT_CSR = mask;
   return 0;
 }
 
@@ -883,6 +972,7 @@ int cmd_rspi(int argc,const char**argv) {
       _puts("  (");
       _print_int(i);
       _puts(")");
+      _puts("\n\r");
     }
   }
   else if ( _strcmp(argv[1],"hmc") == 0 ) {
@@ -903,6 +993,7 @@ int cmd_rspi(int argc,const char**argv) {
       _puts("  (");
       _print_int(i);
       _puts(")");
+      _puts("\n\r");
     }
   }
   else if ( _strcmp(argv[1],"adc0") == 0 ) {
@@ -924,6 +1015,7 @@ int cmd_rspi(int argc,const char**argv) {
       _puts("  (");
       _print_int(i);
       _puts(")");
+      _puts("\n\r");
 
     }
   }
@@ -946,6 +1038,7 @@ int cmd_rspi(int argc,const char**argv) {
       _puts("  (");
       _print_int(i);
       _puts(")");
+      _puts("\n\r");
     }
   }
 
@@ -978,6 +1071,7 @@ int cmd_wspi(int argc,const char **argv) {
       _puts("  (");
       _print_int(i);
       _puts(")");
+      _puts("\n\r");
     }
   }
   else if ( _strcmp(argv[1],"adc0") == 0 ) {
@@ -995,6 +1089,7 @@ int cmd_wspi(int argc,const char **argv) {
       _puts("  (");
       _print_int(i);
       _puts(")");
+      _puts("\n\r");
     }
   }
   else if ( _strcmp(argv[1],"adc1") == 0 ) {
@@ -1012,6 +1107,7 @@ int cmd_wspi(int argc,const char **argv) {
       _puts("  (");
       _print_int(i);
       _puts(")");
+      _puts("\n\r");
     }
   }
   return 0;
@@ -1325,12 +1421,25 @@ int cmd_xping(int argc,const char **argv) {
 }
 
 void print_version() {
-  __puts("\n\rPurdue debug monitor 1.00 - AMC502+XAUI+FMC228(1) version.\n\r");
+  __puts("\n\rPurdue debug monitor 1.05 - AMC502+XAUI+FMC228(1) version.\n\r");
+  __puts("Built from monitor_amc502_fmc228.c\n\r");
   __puts("Built " __DATE__ " " __TIME__"\n\r\n\r");
 }
 
 int cmd_ver(int argc,const char **argv) {
   print_version();
+  /* Read the FPGA on demand. Boot must not depend on an FMC bus access. */
+  _puts("UEM identity ");
+  _print_hex_long(UEM_IDENTITY[0]);
+  _puts(" firmware ");
+  _print_hex_long(UEM_IDENTITY[1]);
+  _puts(" build ");
+  _print_hex_long(UEM_IDENTITY[2]);
+  _puts(" format ");
+  _print_hex_long(UEM_IDENTITY[3]);
+  _puts(" capabilities ");
+  _print_hex_long(UEM_IDENTITY[4]);
+  _puts("\n\r");
   return 0;
 }
 
@@ -1349,7 +1458,7 @@ struct s_cmd cmds[] = {
   { "ntp", " <addr>", cmd_ntp },
   { "send", " <addr> <port>", cmd_send },
   { "stream", " <addr> <port> [on|off]", cmd_stream },
-  { "setup", "{mux0|mux1|lmk|hmc|adc0|adc1|all}", cmd_setup },
+  { "setup", "{mux|mux0|mux1|lmk|hmc|adc0|adc1|all}", cmd_setup },
   { "count", "[<chan>]", cmd_count },
   { "pll", "", cmd_pll },
   { "rspi", "{lmk|hmc|adc0|adc1} <addr>", cmd_rspi },

@@ -1,6 +1,6 @@
 # Event Chain Metadata
 
-This document describes the event chain used by the Mu2e firmware data stream in the same order as `event_types.py`, but in human-readable form.
+This document describes Mu2e firmware event words in the order used by the [frame parser](event_utils.py) and [decoder](hex_check_classes.py).
 
 The parser reads the stream as a sequence of 32-bit words. Each word is shown below as an 8-hex-character regex pattern.
 
@@ -46,10 +46,46 @@ Conventions:
 ### `event_number_evn`
 
 - Regex: `........`
-- Meaning: event number
-- Next: `begin_raw_data`
+- Meaning: packet serial on current firmware, incremented for every subevent
+- Next: optional raw section, then `begin_peak_data`
 
-## Raw Data Chain
+## RAW1 and RAW4
+
+The first section starts 20 bytes after `begin_sub_event`. Only subevent zero
+can carry a window. An acquisition with raw disabled goes straight to peaks.
+
+| Little-endian field | RAW1 | RAW4 |
+| --- | --- | --- |
+| Marker | `0x52415731` | `0x52415734` |
+| Descriptor bits 31–16 | Actual groups, 0–512 | Actual groups per ADC, 0–128 |
+| Descriptor bits 15–0 | Physical ADC index, 0–3 | Exactly `0x000f` |
+| First tick | Requested unsigned tick | One common requested tick |
+| Samples | One ADC block | Four contiguous blocks in ADC order 0, 1, 2, 3 |
+| Trailer | `0xfefefefe` | One `0xfefefefe` after all four blocks |
+
+Each block contains four signed 16-bit samples per group, oldest lane first.
+Advance by the declared length even when samples resemble event markers.
+An early gate end can shorten all four blocks to the same length, including
+zero. The peak section retains its separate ADC order of 3, 2, 1, 0.
+
+For closed files use [CaptureSettings](capture_file.py) and consume
+`decoded_events` through the end of the file. RAW4 requires v29.11, format 2,
+capabilities `000000ff`, an assigned build and bitfile SHA-256. The header
+must include `Raw ADC Enabled` 1, `Raw ADC Channel` 0, `Raw ADC Channel Mask` 15,
+`Raw ADC First Tick`, requested `Raw ADC Groups` per ADC and `Raw Data Length`
+equal to that request minus one. RAW1 omits the mask. The low-level
+`Event(..., data_format=2)` decoder alone cannot establish file provenance.
+
+`SubEvent.raw_windows` contains zero, one or four windows in physical ADC order.
+`SubEvent.raw_window` is populated only for RAW1. Each `ChannelData.raw_window`
+points to that channel's window. In the [ROOT export](export_hex_check_data.py)
+RAW4 uses schema 4, adding `events.raw_adc_channel_mask`. The selector remains
+zero and `raw_groups` is the actual count per ADC. Schema 3 remains in use for
+other files. In `raw_samples`, `channel_number` is ADC index plus one and
+`raw_transport` retains every signed bit. The sample index resets for each ADC.
+Time in ns is `(4 * raw_first_tick + sample_index) * raw_sample_period_ns`.
+
+## Legacy Raw Data Chain
 
 ### `begin_raw_data`
 
@@ -179,20 +215,30 @@ The parser comments describe this word as:
 
 - a leading `01` marker in the top bits
 - a 2-bit peak position code
-- a 28-bit counter
+- the low 28 bits of the coarse tick counter
 
-The 28-bit counter is converted to time in ns by multiplying by 4.
+Untagged historical captures and UEM data format 1 have 28-bit ticks.
+For UEM data format 2 the upper four bits come from the following value
+word. Use the `UEM Data Format` capture header and check it against the
+firmware identity before selecting the decoder. A short capture can have
+identical bytes under both layouts.
+
+Multiply the complete unsigned counter by 4 for the nominal coarse time in
+ns. Add the lane number for the nominal sample time in ns. The ROOT branches
+`peak_time_ns` and `peak_sample_time_ns` use signed 64-bit integers. The
+300,000,000-tick gate setting limit does not truncate the timestamp field.
 
 ### `peak_height_data_2`
 
-- Regex: `....0000`
+- Regex: `....0000` in format 1 and `....0.00` in format 2
 - Meaning: second 32-bit word of one peak-height record
 - Next: `peak_height_end`, `peak_height_data_1`
 
 The parser comments describe this word as:
 
-- upper 16 bits fixed at `0x0000`
-- lower 16 bits holding the signed peak height
+- bits 31:20 reserved and zero
+- bits 19:16 reserved and zero for format 1, or tick bits 31:28 in format 2
+- bits 15:0 holding the signed transport height
 
 ### `peak_height_end`
 
@@ -222,32 +268,43 @@ The parser comments and the PDF describe this word as:
 ### `peak_area_data_2`
 
 - Regex: `........`
-- Meaning: area from pulse beginning to the maximum peak
+- Meaning: signed 32-bit full integral in transport-word units
 - Next: `peak_area_data_3`
 
 ### `peak_area_data_3`
 
 - Regex: `........`
-- Meaning: total pulse area
+- Meaning: signed 32-bit partial integral in transport-word units
 - Next: `peak_area_data_4`
+
+On v29.5 the partial includes the quartet of the selected height, stopping
+at the last included quartet if the height occurs on the release edge.
+Python exposes the signed sums as `area_total` and `area_begin_to_max`,
+also called `full_integral` and `partial_integral`. The corresponding unsigned
+bit patterns are `full_integral_raw` and `partial_integral_raw`. Keep the low
+transport nibble when checking a sum against a RAW1 waveform.
 
 ### `peak_area_data_4`
 
-- Regex: `......0.`
+- Regex: `......0.` in format 1 and `........` in format 2
 - Meaning: time from trigger to the maximum peak
 - Next: `peak_area_data_5`
 
-The parser treats the lower 28 bits as a counter and converts to ns by multiplying by 4.
+In format 1 and untagged historical files, bits 31:28 of each of words 4–6
+are zero. In format 2 each word holds a complete unsigned 32-bit tick.
+Multiply by 4 for nominal ns. The ROOT time and width branches use signed
+64-bit integers. Identify headers and trailers only at record boundaries.
+Signed sums and timestamp words can contain marker values.
 
 ### `peak_area_data_5`
 
-- Regex: `......0.`
+- Regex: `......0.` in format 1 and `........` in format 2
 - Meaning: time from trigger to the beginning of the pulse
 - Next: `peak_area_data_6`
 
 ### `peak_area_data_6`
 
-- Regex: `......0.`
+- Regex: `......0.` in format 1 and `........` in format 2
 - Meaning: time from trigger to the end of the pulse
 - Next: `peak_area_end`, `peak_area_data_1`
 
@@ -302,12 +359,12 @@ One full event is therefore read in this order:
    `fmc228_number`
    `sub_event_number_evn`
    `event_number_evn`
-   raw-data chain
+   optional RAW1, RAW4 or legacy raw-data chain
    peak-data chain
    `end_sub_event`
 3. `end_event`
 
-Within each raw-data chain:
+Within each legacy raw-data chain:
 
 1. `begin_raw_data`
 2. `byte_order2`
@@ -332,6 +389,6 @@ Within each peak-data channel:
 
 ## Notes From Current Parser Behavior
 
-- The parser can split one raw event into multiple logical events if the subevent number resets unexpectedly.
-- A peak-area record with an invalid `peak_area_data_1` marker is skipped without aborting the rest of the event.
+- Historical recovery can split an event on subevent number resets. RAW4 requires contiguous event boundaries, subevent numbers and packet serials. It rejects synthesized framing.
+- Historical recovery can skip an invalid peak-area marker. A versioned capture requires complete structured peak blocks.
 - An event is considered empty if it contains no raw samples, no peak-height entries, and no peak-area entries.

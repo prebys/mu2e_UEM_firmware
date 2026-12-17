@@ -31,8 +31,10 @@ def test_peak_area_decodes_corrected_word_semantics() -> None:
     assert area.max_peak_adc == -120
     assert area.full_integral == -62_856
     assert area.partial_integral == -6_580
-    assert area.area_total == area.full_integral_raw
-    assert area.area_begin_to_max == area.partial_integral_raw
+    assert area.full_integral_raw == 0xFFFF0A78
+    assert area.partial_integral_raw == 0xFFFFE64C
+    assert area.area_total == area.full_integral
+    assert area.area_begin_to_max == area.partial_integral
     assert area.status_code == PeakArea.STATUS_VALID
     assert area.is_charge_parent
 

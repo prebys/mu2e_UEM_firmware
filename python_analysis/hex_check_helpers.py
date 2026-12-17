@@ -10,10 +10,6 @@ def setup_logging(level: int = logging.INFO) -> None:
         format="%(name)s: %(message)s",
     )
 
-# Call early (e.g. at start of main/new_main)
-setup_logging(logging.INFO)
-
-
 def convert_voltage(v, round_n=None, integer_mode='s12'):
     # ADC peak-to-peak is 1.34V (+/- 0.67V), so 0.67V = 2047, -0.67V = -2048
     # Voltage at FMC228 transformer is 2.52V, ratio is 2.52V / 1.34V = 1.88V
@@ -136,7 +132,7 @@ class ParentHasChannelNumber(ParentHasSubEventNumber):
     
     
 PeakHeaderTuple = NamedTuple("PeakHeader", [("position", int), ("time_ns", int)])
-PeakHeightTuple = NamedTuple("PeakHeight", [("height", int)])
+PeakHeightTuple = NamedTuple("PeakHeight", [("height", int), ("transport", int)])
 
 DoubleADCTupleWithCount = NamedTuple("DoubleADCTupleWithCount",
                                      [("adc1", int), ("adc2", int), ("count", int)])  # s12

@@ -3,9 +3,8 @@ import logging
 import struct
 from collections import Counter
 from contextlib import contextmanager
-from threading import get_ident
 from dataclasses import dataclass
-from enum import Enum, auto
+from threading import get_ident
 from typing import Optional, Union
 
 from python_analysis.hex_check_config import config
@@ -13,7 +12,11 @@ from python_analysis.hex_check_helpers import (endian_conversion, signed, chunk,
                                                ParentHasEventNumber, ParentHasSubEventNumber,
                                                DoubleADCTupleWithCount, DoubleADCTuple, SingleADC,
                                                PeakHeaderTuple, PeakHeightTuple, convert_voltage)
-from python_analysis.event_utils import parse_timestamp_and_strip
+from python_analysis.event_utils import (EVENT_END, RAW4_MARKER, RAW_WINDOW_HEADER_LEN, RAW_WINDOW_MARKER,
+                                         RAW_WINDOW_TRAILER, has_raw4, raw4_subevents,
+                                         SUBEVENT_HEADER_LEN, iter_subevent_matches, parse_timestamp_and_strip,
+                                         PEAK_SECTION_START, peak_layout, raw_window_end)
+from python_analysis.event_utils import SUBEVENT_END as SUB_EVENT_END, SUBEVENT_START as SUB_EVENT_START
 
 if __name__ == "__main__":
     raise ImportError("This module is not meant to be run directly. Please use it as a library.")
@@ -25,16 +28,9 @@ EVENT_LOGGER = logging.getLogger("Event")
 SUBEVENT_LOGGER = logging.getLogger("SubEvent")
 CHANNELDATA_LOGGER = logging.getLogger("ChannelData")
 
-DECODE_PEAK_AREA_LOGGER.setLevel(logging.INFO)
-PARSE_PEAK_AREA_LOGGER.setLevel(logging.INFO)
-EVENT_LOGGER.setLevel(logging.INFO)
-SUBEVENT_LOGGER.setLevel(logging.INFO)
-CHANNELDATA_LOGGER.setLevel(logging.INFO)
-
-
 @contextmanager
 def record_decoder_warnings(log=None):
-    """Count warnings from the UEM decoder on this thread and optionally copy them to a run log."""
+    """Count decoder warnings on this thread and optionally copy them to a run log."""
     counts = Counter()
     owner = get_ident()
     loggers = (DECODE_PEAK_AREA_LOGGER, PARSE_PEAK_AREA_LOGGER, EVENT_LOGGER, SUBEVENT_LOGGER, CHANNELDATA_LOGGER)
@@ -57,17 +53,10 @@ def record_decoder_warnings(log=None):
             logger.removeHandler(handler)
 
 
-class AbortPeak(Exception):
-    """Abort parsing of one malformed peak record without failing the parent event."""
-
-
-SUB_EVENT_START = b"\x00\xff\xff\xff\xf4\xf3\xf2\xf1"
-SUB_EVENT_END = b"\xed\xed\xed\xed\x00\xfc\xfc\xfc"
 RAW_SECTION_START = b"\xfd\xfd\xfd\xfd\xf4\xf3\xf2\xf1"
 RAW_SECTION_END = b"\xfe\xfe\xfe\xfe"
 RAW_CHANNEL_START = b"\xfa\xfa"
 RAW_CHANNEL_END = b"\xfb\xfb\xfb\xfb"
-PEAK_SECTION_START = b"\xef\xef\xef\xef"
 PEAK_SECTION_END = b"\xed\xed\xed\xed"
 PEAK_CHANNEL_START = b"\xee\xee"
 PEAK_CHANNEL_END = b"\xbb\xbb\xbb\xbb\xec\xec\xec\xec"
@@ -77,15 +66,6 @@ PEAK_AREA_START = b"\xce\xce\xdd\xdd\xdd\xdd"
 PEAK_AREA_END = b"\xde\xde\xde\xde\xbb\xbb"
 EVENT_NUMBER_OFFSET = slice(20, 24)
 SUB_EVENT_NUMBER_OFFSET = slice(12, 16)
-
-
-class PeakAreaWord(Enum):
-    DATA_1 = auto()
-    DATA_2 = auto()
-    DATA_3 = auto()
-    DATA_4 = auto()
-    DATA_5 = auto()
-    DATA_6 = auto()
 
 
 def _unpack_u32_le(word_bytes: bytes) -> int:
@@ -101,7 +81,7 @@ def _unpack_u32_le(word_bytes: bytes) -> int:
 def _extract_delimited_blocks(section: bytes,
                               block_start: bytes,
                               block_end: bytes,
-                              max_blocks: int = 4) -> list[str]:
+                              max_blocks: int = 4) -> list[bytes]:
     """Extract up to `max_blocks` blocks delimited by fixed start/end markers."""
     out: list[bytes] = []
     cursor = 0
@@ -122,12 +102,12 @@ def _extract_raw_data_channels(data_str: bytes) -> list[bytes]:
     """Extract raw-data channel blocks from one subevent with a single marker walk."""
     raw_start = data_str.find(RAW_SECTION_START)
     if raw_start == -1:
-        return [""] * 4
+        return [b""] * 4
 
     raw_payload_start = raw_start + len(RAW_SECTION_START) + 4  # skip repeated event number word
     raw_end = data_str.find(RAW_SECTION_END, raw_payload_start)
     if raw_end == -1:
-        return [""] * 4
+        return [b""] * 4
 
     channels = _extract_delimited_blocks(
         data_str[raw_payload_start:raw_end],
@@ -135,19 +115,19 @@ def _extract_raw_data_channels(data_str: bytes) -> list[bytes]:
         block_end=RAW_CHANNEL_END,
         max_blocks=4,
     )
-    return channels + [""] * (4 - len(channels))
+    return channels + [b""] * (4 - len(channels))
 
 
 def _extract_peak_channels(data_str: bytes) -> list[bytes]:
     """Extract peak-data channel blocks from one subevent with a single marker walk."""
     peak_start = data_str.find(PEAK_SECTION_START)
     if peak_start == -1:
-        return [""] * 4
+        return [b""] * 4
 
     peak_payload_start = peak_start + len(PEAK_SECTION_START)
     peak_end = data_str.find(PEAK_SECTION_END, peak_payload_start)
     if peak_end == -1:
-        return [""] * 4
+        return [b""] * 4
 
     channels = _extract_delimited_blocks(
         data_str[peak_payload_start:peak_end],
@@ -155,18 +135,18 @@ def _extract_peak_channels(data_str: bytes) -> list[bytes]:
         block_end=PEAK_CHANNEL_END,
         max_blocks=4,
     )
-    return channels + [""] * (4 - len(channels))
+    return channels + [b""] * (4 - len(channels))
 
 
 def _extract_payload_between_markers(block: bytes, start_marker: bytes, end_marker: bytes) -> bytes:
     """Return substring between fixed markers, or an empty string if markers are missing."""
     start_idx = block.find(start_marker)
     if start_idx == -1:
-        return ""
+        return b""
     payload_start = start_idx + len(start_marker)
     end_idx = block.find(end_marker, payload_start)
     if end_idx == -1:
-        return ""
+        return b""
     return block[payload_start:end_idx]
 
 
@@ -236,127 +216,6 @@ def _decode_raw_data_word(hex_in: Union[str, bytes] = b"", mode: str = 's12') ->
         raise ValueError("Invalid mode. Please choose 's12', 's16', or 's32'.")
 
 
-def _decode_peak_height_header_word(hex_word: Union[str, bytes]) -> PeakHeaderTuple:
-    """
-    Parse and return peak height header events.
-
-    Each peak height is encoded as two consecutive 32-bit words (8 bytes total). The header structure is:
-
-    -------------------------------
-    Word 1 (32 bits) - Peak Header (examples before endian order swap: 10080040, 27000050, 40000060, 9f220070)
-    -------------------------------
-    Bits 31–30: Constant binary "01" (identifies this as peak height data)
-    Bits 29–28: Peak position code `xx` (binary):
-                - 00: latch_datain_org0 (first sample)
-                - 01: latch_datain_org1 (second sample)
-                - 10: latch_datain_org2 (third sample)
-                - 11: latch_datain_org3 (fourth sample)
-    Bits 27–0 : 28-bit counter value (time from trigger, each clock cycle is 4ns)
-    Time = (# of clock cycles) * 4ns
-
-    Notes:
-        - Data is received little-endian (f4f3f2f1) and must be reversed
-        - MSB nibble is always one of: 0x7, 0x6, 0x5, 0x4
-    """
-    word = endian_conversion(hex_word)
-
-    # first word
-    # 0x70, 0x60, 0x50, or 0x40
-    first_word = (word & 0xF0000000) >> 28
-    if first_word not in [0x7, 0x6, 0x5, 0x4]:
-        raise ValueError(f"Invalid first word: {hex(first_word)} in {hex_word}. "
-                         f"Expected one of [0x70, 0x60, 0x50, 0x40].")
-    peak_location = first_word & 0b0011  # get the last two bits of the first word
-    counter = (word & 0x0FFFFFFF)  # 28-bit counter value
-    time = counter * 4  # time in ns
-    return PeakHeaderTuple(peak_location, time)
-
-
-def _decode_peak_height_value_word(hex_word: Union[str, bytes]) -> PeakHeightTuple:
-    """
-    Parse and return peak height events.
-
-    Each peak height is encoded as two consecutive 32-bit words (8 bytes total). The height structure is:
-
-    -------------------------------
-    Word 2 (32 bits) - Peak Value (examples before endian order swap: 06ca0000, 14ca0000, 4dca0000, 4bca0000)
-    -------------------------------
-    Bits 31–16: Constant 0x0000 (reserved)
-    Bits 15–0 : 16-bit signed peak height (ADC value at peak)
-
-    Notes:
-        - Final byte is always 0x00 (lower 16 bits = 0x0000)
-    """
-    word = endian_conversion(hex_word)
-
-    # top 16 bits are always 0x0000
-    if (word & 0xFFFF0000) != 0:
-        raise ValueError(
-            f"Invalid second word: {hex(word)}. Expected top 16 bits to be 0x0000.")
-    # bottom 16 bits are the signed peak height
-    peak_height = signed(word & 0x0000FFFF, 16)
-
-    # convert to hex string and pad with zeros
-    word_bytes = peak_height.to_bytes(2, byteorder='little', signed=True) + b"\x00\x00"
-    proper_height = _decode_raw_data_word(mode='s12', hex_in=word_bytes)[0]  # convert to signed 12-bit
-    return PeakHeightTuple(proper_height)
-
-
-def _decode_peak_area(hex_word: Union[str, bytes],
-                      peak_type: PeakAreaWord) -> int:
-    """
-    Peak area data structure with one FMC228 card. Total six 32-bit words.
-    +------------------+----------+--------------------------------------------------------------+
-    | Bits field       | Bits     | Meaning                                                      |
-    +------------------+----------+--------------------------------------------------------------+
-    | 16-bit x"1111"   | 16 bits  | 16-bit word shows the maximum peak in the pulse.             |
-    |           32 bits           | 32-bit signed word shows the full-window pulse integral      |
-    |                  |          | (`sum_pulse` in the HDL).                                    |
-    |           32 bits           | 32-bit signed word shows the partial begin-to-peak integral  |
-    |                  |          | (`sum0` in the HDL).                                         |
-    | 4-bit x"0"       | 28 bits  | 28-bit word shows the time from the trigger to the maximum   |
-    |                  |          | peak in the pulse.                                           |
-    | 4-bit x"0"       | 28 bits  | 28-bit word shows the time from the trigger to the beginning |
-    |                  |          | of the pulse.                                                |
-    | 4-bit x"0"       | 28 bits  | 28-bit word shows the time from the trigger to the end of    |
-    |                  |          | the pulse.                                                   |
-    +------------------+----------+--------------------------------------------------------------+
-    """
-    logger = DECODE_PEAK_AREA_LOGGER
-    word = endian_conversion(hex_word)
-    if peak_type is PeakAreaWord.DATA_1:
-        # examples before conversions: c7e51111, bee51111, cbe51111
-        # example, "c7ef1111" becomes "0x11_11_e5_c7" after endian conversion
-        # top bits are always 0x1111, bottom bits are the actual data
-        top = (word >> 16) & 0xFFFF
-        bottom = word & 0xFFFF
-        # logger.debug(f"Decoding peak area data 1 from {hex_word.hex() if isinstance(hex_word, bytes) else hex_word}, endian converted to {hex(word)}. ")
-        if top != 0x1111:
-            raise AbortPeak(
-                f"Invalid peak_area_data_1 marker in {hex_word}: got 0x{top:04x}, expected 0x1111."
-            )
-
-        return bottom
-    elif peak_type is PeakAreaWord.DATA_2:
-        # examples before conversions: 2c8bf9ff, c089f9ff, b48ef9ff
-        # logger.debug(f"Decoding peak area data 2 from {hex_word.hex() if isinstance(hex_word, bytes) else hex_word}, endian converted to {hex(word)}.")
-        return word
-    elif peak_type is PeakAreaWord.DATA_3:
-        # examples before conversions: b089fdff, b821fdff
-        # logger.debug(f"Decoding peak area data 3 from {hex_word.hex() if isinstance(hex_word, bytes) else hex_word}, endian converted to {hex(word)}.")
-        return word
-    elif peak_type in (PeakAreaWord.DATA_4, PeakAreaWord.DATA_5, PeakAreaWord.DATA_6):
-        # examples of different peak types before conversions: 
-        # 4: 45170000, 78170000, db170000
-        # 5: 89180000, b5110000, d2110000
-        # 6: d4c0a000, e2c0a000, f0c0a000
-        time_to_peak = (word & 0x0FFFFFFF) * 4  # multiply to convert clock counter to ns
-        # logger.debug(f"Decoding {peak_type} from {hex_word.hex() if isinstance(hex_word, bytes) else hex_word}, endian converted to {hex(word)}. ")
-        return time_to_peak
-    else:
-        raise ValueError(f"Invalid peak area data type: {hex_word}")
-
-
 def _parse_raw_data_channel(channel: "ChannelData", block: bytes) -> list["RawData"]:
     """Strip headers/trailer, convert packets to Events, flatten 2-word raw_data."""
     # inside each raw_data_channel, it starts with seven packets of headers
@@ -367,10 +226,15 @@ def _parse_raw_data_channel(channel: "ChannelData", block: bytes) -> list["RawDa
     HEADER_LENGTH = 7
     FOOTER_LENGTH = 1
     payload = block[PACKET_LENGTH * HEADER_LENGTH: -PACKET_LENGTH * FOOTER_LENGTH]
-    assert len(payload) % 4 == 0, f"Payload length {len(payload)} is not a multiple of 4."
+    return _decode_raw_data_payload(channel, payload)
+
+
+def _decode_raw_data_payload(channel: "ChannelData", payload: bytes) -> list["RawData"]:
+    if len(payload) % 4:
+        raise ValueError(f"Payload length {len(payload)} is not a multiple of 4.")
 
     out: list[RawData] = []
-    for hex_word in chunk(payload, size=PACKET_LENGTH):
+    for hex_word in chunk(payload, size=4):
         raw_data_result = _decode_raw_data_word(hex_in=hex_word, mode=config.integer_mode)
 
         if isinstance(raw_data_result, DoubleADCTupleWithCount):
@@ -392,72 +256,40 @@ def _parse_raw_data_channel(channel: "ChannelData", block: bytes) -> list["RawDa
     return out
 
 
-def _parse_peak_height_channel(channel: "ChannelData", block: bytes) -> list["PeakHeight"]:
-    """Strip headers/trailer, convert packets to Events, flatten 2-word peak_height_data."""
-    # aaaa is second half of overall peak_finding_header
-    # cccc_cccc is peak height header
-    # cece_cece = peak height end
-    # dddd = first half of peak area header
-    payload = _extract_payload_between_markers(block, PEAK_HEIGHT_START, PEAK_HEIGHT_END)
-    if not payload:
-        return []
-    assert len(payload) % 8 == 0, f"{channel}: height payload length {len(payload)} is not a multiple of 8."
-    out = []
-
-    # make placeholder to take advantage of Event's regex matching on peak format
-    # Event checks format if the "previous" arg is filled and "current" is not
-    chunks = list(chunk(payload, size=8))
-    # print(chunks)
-    for pair in chunks:
-        w1 = pair[:4]
-        w2 = pair[4:]
-
-        header = _decode_peak_height_header_word(w1)
-        value = _decode_peak_height_value_word(w2)
-
-        out.append(
-            PeakHeight.from_header_and_value(channel, header, value)
-        )
-    return out
+def _parse_peak_height_channel(channel: "ChannelData", payload: bytes, data_format) -> list["PeakHeight"]:
+    """Keep the lane in word 1. Format 2 puts the high tick nibble in word 2."""
+    if len(payload) % 8:
+        raise ValueError(f"{channel}: height payload length {len(payload)} is not a multiple of 8")
+    reserved_start = 20 if data_format == 2 else 16
+    result = []
+    for header, value in struct.iter_unpack("<II", payload):
+        if header >> 30 != 1:
+            raise ValueError(f"{channel}: invalid peak height marker {header:08x}")
+        if value >> reserved_start:
+            raise ValueError(f"{channel}: reserved peak height bits set in {value:08x}")
+        # For untagged and format 1 captures the upper 16 bits must all be zero.
+        tick = ((value >> 16) << 28) | (header & 0x0fffffff)
+        lane = (header >> 28) & 3
+        transport = signed(value & 0xffff, 16)
+        result.append(PeakHeight.from_header_and_value(
+            channel, PeakHeaderTuple(lane, 4 * tick), PeakHeightTuple(transport >> 4, transport)))
+    return result
 
 
-def _parse_peak_area_channel(channel: "ChannelData", block: bytes) -> list["PeakArea"]:
-    """Strip headers/trailer and decode six-word peak-area records."""
-    # cece = peak height end
-    # dddd_dddd = peak area header
-    # dede_dede = peak area end
-    # bbbb = first half of end peak data
-    logger = PARSE_PEAK_AREA_LOGGER
-
-    out = []
-    payload = _extract_payload_between_markers(block, PEAK_AREA_START, PEAK_AREA_END)
-    if not payload:
-        return []
+def _parse_peak_area_channel(channel: "ChannelData", payload: bytes, data_format) -> list["PeakArea"]:
+    """Decode whole six-word slots, retaining signed integral and timing precision."""
     if len(payload) % 24:
-        logger.warning("%s: area payload length %d is not a multiple of 24; skipping this channel's area payload",
-                       channel, len(payload))
-        return out
-
-    chunks = list(chunk(payload, size=24))
-    logger.debug(chunks)
-    for h in chunks:
-        try:
-            data1 = _decode_peak_area(h[0:4], PeakAreaWord.DATA_1)
-            data2 = _decode_peak_area(h[4:8], PeakAreaWord.DATA_2)
-            data3 = _decode_peak_area(h[8:12], PeakAreaWord.DATA_3)
-            data4 = _decode_peak_area(h[12:16], PeakAreaWord.DATA_4)
-            data5 = _decode_peak_area(h[16:20], PeakAreaWord.DATA_5)
-            data6 = _decode_peak_area(h[20:24], PeakAreaWord.DATA_6)
-        except AbortPeak as e:
-            # print the data of the exception but continue parsing the rest of the peaks in the channel
-            logger.warning(f"Aborting peak area parsing for one peak in {channel} due to error: {e}. "
-                            f"Continuing with next peak.")
+        PARSE_PEAK_AREA_LOGGER.warning("%s: area payload length %d is not a multiple of 24", channel, len(payload))
+        return []
+    result = []
+    for header, full, partial, maximum, begin, end in struct.iter_unpack("<6I", payload):
+        if header >> 16 != 0x1111:
+            PARSE_PEAK_AREA_LOGGER.warning("%s: invalid peak area marker %08x, skipping slot", channel, header)
             continue
-        else:
-            peak_area = PeakArea.from_ints(channel, data1, data2, data3, data4, data5, data6)
-            out.append(peak_area)
-
-    return out
+        if data_format != 2 and (maximum | begin | end) >> 28:
+            raise ValueError(f"{channel}: reserved peak area timing bits set in a 28-bit capture")
+        result.append(PeakArea.from_ints(channel, header & 0xffff, full, partial, 4 * maximum, 4 * begin, 4 * end))
+    return result
 
 
 class Event:
@@ -468,7 +300,11 @@ class Event:
 
     Some new event types will also start with 0xff_ff_ff_f1 followed by an 8-byte unix timestamp"""
 
-    def __init__(self, internal_event_number, data_str: bytes, verbosity=logging.INFO):
+    def __init__(self, internal_event_number, data_str: bytes, verbosity=logging.INFO, *, data_format=None):
+        # Untagged historical captures and format 1 have the same peak layout.
+        if data_format is not None and (type(data_format) is not int or data_format not in (1, 2)):
+            raise ValueError(f"Unsupported UEM data format {data_format!r}")
+        self.data_format = data_format
         logger = EVENT_LOGGER
         # check for timestamp in beginning of event, first four bytes of data_str will be ffffff11
         logger.debug("")
@@ -482,6 +318,8 @@ class Event:
         else:
             logger.debug(f"No timestamp found in event start.")
 
+        if len(data_str) < EVENT_NUMBER_OFFSET.stop:
+            raise ValueError("Incomplete event header")
         self.event_number = _unpack_u32_le(data_str[EVENT_NUMBER_OFFSET])
         self.internal_event_number: int = internal_event_number
 
@@ -492,12 +330,18 @@ class Event:
             logger.info(f"Event {self.event_number}-{self.internal_event_number} has no timestamp.")
 
         # get sub events
-        sub_events = _extract_delimited_blocks(
-            data_str,
-            block_start=SUB_EVENT_START,
-            block_end=SUB_EVENT_END,
-            max_blocks=10_000,
-        )
+        self.raw4 = has_raw4(data_str)
+        if self.raw4:
+            if data_format != 2:
+                raise ValueError("RAW4 requires UEM data format 2")
+            spans = raw4_subevents(data_str, 0)
+            if spans[-1][1] + len(EVENT_END) != len(data_str):
+                raise ValueError("Unexpected bytes after RAW4 event trailer")
+        else:
+            spans = iter_subevent_matches(data_str)
+        sub_events = [data_str[start:end] for start, end in spans]
+        if data_format is not None and not sub_events:
+            raise ValueError("No complete subevent in versioned UEM event")
         logger.debug(f"Event {self.event_number}-{self.internal_event_number} has {len(sub_events)} "
                      f"sub-events.")
         self.sub_events = [SubEvent(self, sub_event_hex_str) for sub_event_hex_str in sub_events]
@@ -528,6 +372,15 @@ class Event:
         return f"<Event #{self.event_number}-{self.internal_event_number}, {len(self.sub_events)} sub-events>"
 
 
+@dataclass(slots=True, frozen=True)
+class RawWindow:
+    """Replay data in oldest-first lane order, with four signed transport words per gate tick."""
+
+    adc_channel: int
+    first_tick: int
+    transport_samples: tuple[int, ...]
+
+
 class SubEvent(ParentHasEventNumber):
     def __init__(self, event: Event, data_str: bytes, verbosity=logging.INFO):
         # logging
@@ -536,22 +389,55 @@ class SubEvent(ParentHasEventNumber):
         self.channels: list[ChannelData] = []
         self.parent: Event = event
         self.sub_event_number = _unpack_u32_le(data_str[SUB_EVENT_NUMBER_OFFSET])
+        # The current firmware increments this serial once per UDP subevent.
+        self.packet_serial = _unpack_u32_le(data_str[16:20])
 
         logger.debug(f"Parsing SubEvent for "
                      f"Event #{event.internal_event_number}-{self.sub_event_number}, "
                      f"hex length {len(data_str)}.")
 
-        # RAW DATA
-        # list of four hex strings, one for each of the channels
-        raw_data_channels = _extract_raw_data_channels(data_str)
-        if raw_data_channels == [""] * 4:
-            logger.debug(f"SubEvent {self.event_number}-{self.internal_event_number}-{self.sub_event_number} has no raw data channels.")
+        windows = {}
+        raw_start = SUBEVENT_HEADER_LEN
+        raw4 = data_str.startswith(RAW4_MARKER, raw_start)
+        if raw4 or data_str.startswith(RAW_WINDOW_MARKER, raw_start):
+            if raw4 and (not event.raw4 or self.sub_event_number != 0):
+                raise ValueError("RAW4 requires framed subevent zero")
+            if raw4 and config.integer_mode == "s32":
+                raise ValueError("RAW4 requires s12 or s16 scaling")
+            raw_end = raw_window_end(data_str, raw_start)
+            descriptor, first_tick = struct.unpack_from("<II", data_str, raw_start + 4)
+            sample_end = raw_end - len(RAW_WINDOW_TRAILER)
+            if not raw4 and (self.sub_event_number != 0 or descriptor & 0xfffc):
+                raise ValueError("Invalid RAW1 subevent or channel descriptor")
+            if (data_str[sample_end:raw_end] != RAW_WINDOW_TRAILER
+                    or not data_str.startswith(PEAK_SECTION_START, raw_end)):
+                name = "RAW4" if raw4 else "RAW1"
+                raise ValueError(f"{name} length or trailer does not match the peak block boundary")
 
-        # PEAK DATA
-        # list of four hex strings, one for each of the channels
-        peak_channels = _extract_peak_channels(data_str)
+            cursor = raw_start + RAW_WINDOW_HEADER_LEN
+            samples = struct.Struct(f"<{(descriptor >> 16) * 4}h")
+            for adc in (range(4) if raw4 else (descriptor & 3,)):
+                windows[adc] = RawWindow(adc, first_tick, samples.unpack_from(data_str, cursor))
+                cursor += samples.size
+        else:
+            raw_end = raw_start
+        self.raw_windows: tuple[RawWindow, ...] = tuple(windows.values())
+        self.raw_window: Optional[RawWindow] = self.raw_windows[0] if len(windows) == 1 else None
 
-        # logger.debug('\n'.join(peak_channels))
+        layout = peak_layout(data_str, raw_end)
+        if layout is not None and layout[0] == len(data_str):
+            raw_data_channels = [b""] * 4
+            peak_channels = [(data_str[h], data_str[a]) for h, a in layout[1]]
+        elif event.data_format is not None:
+            raise ValueError("Malformed channel framing in versioned UEM peak block")
+        else:
+            # Older layouts can contain a legacy raw block or nonstandard
+            # headers. Preserve recovery and per-slot warnings for those files.
+            raw_data_channels = [b""] * 4 if self.raw_window else _extract_raw_data_channels(data_str)
+            peak_channels = [
+                (_extract_payload_between_markers(block, PEAK_HEIGHT_START, PEAK_HEIGHT_END),
+                 _extract_payload_between_markers(block, PEAK_AREA_START, PEAK_AREA_END))
+                for block in _extract_peak_channels(data_str[raw_end:])]
 
         for i in range(4):
             channel_num = 4 - i  # starts with channel 4 and counts down to channel 1
@@ -559,7 +445,7 @@ class SubEvent(ParentHasEventNumber):
                                   channel_num,
                                   raw_data_channels[i],
                                   peak_channels[i],
-                                  )
+                                  raw_window=windows.get(channel_num - 1))
             self.channels.append(channel)
         self.channels = self.channels[::-1]  # reverse order so channel 1 is first
 
@@ -582,8 +468,11 @@ class ChannelData(ParentHasSubEventNumber):
                  sub_event: SubEvent,
                  channel_num: int,
                  raw_data_hex_string: bytes,
-                 peaks_hex_string: bytes,
-                 verbosity=logging.INFO
+                 peak_payloads: tuple[bytes, bytes],
+                 verbosity=logging.INFO,
+                 *,
+                 raw_payload: Optional[bytes] = None,
+                 raw_window: RawWindow | None = None,
                  ):
         logger = CHANNELDATA_LOGGER
 
@@ -592,19 +481,31 @@ class ChannelData(ParentHasSubEventNumber):
         self.event_num_string = f"{self.internal_event_number}-{self.sub_event_number}-{self.channel_number}"
 
         # RAW DATA
-        self.raw_data_list = _parse_raw_data_channel(self, raw_data_hex_string)
+        self.raw_window = raw_window
+        if raw_payload is not None:
+            self.raw_data_list = _decode_raw_data_payload(self, raw_payload)
+        elif raw_window is None:
+            self.raw_data_list = _parse_raw_data_channel(self, raw_data_hex_string)
+        elif config.integer_mode in ("s12", "s16"):
+            # The signed transport tuple is already in lane order. Reuse it for both scales.
+            shift = 4 if config.integer_mode == "s12" else 0
+            self.raw_data_list = [RawData(self, sample >> shift) for sample in raw_window.transport_samples]
+        else:
+            # Keep the original RAW1 packed-word diagnostic mode.
+            samples = raw_window.transport_samples
+            self.raw_data_list = _decode_raw_data_payload(self, struct.pack(f"<{len(samples)}h", *samples))
         self.raw_data_length = len(self.raw_data_list)
 
-        # PEAK HEIGHT
-        self.peak_height_list = _parse_peak_height_channel(self, peaks_hex_string)
+        heights, areas = peak_payloads
+        data_format = sub_event.parent.data_format
+        self.peak_height_list = _parse_peak_height_channel(self, heights, data_format)
         self.height_counts = len(self.peak_height_list)
 
-        # PEAK AREA
-        self.peak_area_list = _parse_peak_area_channel(self, peaks_hex_string)  # four lists of PeakArea objects
+        self.peak_area_list = _parse_peak_area_channel(self, areas, data_format)
         self.area_counts = len(self.peak_area_list)
 
         # Total counts
-        if logger.level <= logging.DEBUG:
+        if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
                 f"\n"
                 f"[{self.event_num_string}] [RAW_DATA] length: {self.raw_data_length}.\n"
@@ -643,6 +544,8 @@ class RawData:
 
 @dataclass(slots=True)
 class PeakArea:
+    """Unscaled wire words and signed integrals in 16-bit transport-sample units."""
+
     channel: ChannelData
     max_peak_raw: int
     full_integral_raw: int
@@ -657,33 +560,34 @@ class PeakArea:
 
     @property
     def max_peak(self) -> int:
-        """Compatibility alias for the packed 16-bit peak word."""
+        """The original packed 16-bit word, retained for legacy consumers."""
         return self.max_peak_raw
 
     @property
-    def area_begin_to_max(self) -> int:
-        """Compatibility alias for the raw partial-integral word."""
-        return self.partial_integral_raw
-
-    @property
-    def area_total(self) -> int:
-        """Compatibility alias for the raw full-integral word."""
-        return self.full_integral_raw
+    def max_peak_transport(self) -> int:
+        return signed(self.max_peak_raw, 16)
 
     @property
     def max_peak_adc(self) -> int:
-        """Decode the signed 12-bit ADC value packed in bits 15:4."""
-        return signed((self.max_peak_raw & 0xFFF0) >> 4, 12)
+        return self.max_peak_transport >> 4
 
     @property
     def full_integral(self) -> int:
-        """Full-window signed ADC-sample integral emitted as area word 2."""
         return signed(self.full_integral_raw, 32)
 
     @property
     def partial_integral(self) -> int:
-        """Signed begin-to-peak integral emitted as area word 3."""
         return signed(self.partial_integral_raw, 32)
+
+    @property
+    def area_total(self) -> int:
+        """Signed full integral from the second wire word."""
+        return self.full_integral
+
+    @property
+    def area_begin_to_max(self) -> int:
+        """Signed partial integral from the third wire word."""
+        return self.partial_integral
 
     @property
     def timing_valid(self) -> bool:
@@ -695,6 +599,7 @@ class PeakArea:
 
     @property
     def status_code(self) -> int:
+        # Preserve historical zero/stale records even when unusable as charge parents.
         status = self.STATUS_VALID
         if not self.has_integral:
             status |= self.STATUS_ZERO_INTEGRAL
@@ -715,8 +620,7 @@ class PeakArea:
             return None
 
     @property
-    def peak_area(self) -> Optional[int]:
-        """Return the corrected signed full-window integral."""
+    def peak_area(self) -> int:
         return self.full_integral
 
     @classmethod
@@ -728,7 +632,7 @@ class PeakArea:
                   data4: int,
                   data5: int,
                   data6: int) -> "PeakArea":
-        p = cls(
+        return cls(
             channel=channel,
             max_peak_raw=data1,
             full_integral_raw=data2,
@@ -737,16 +641,14 @@ class PeakArea:
             time_trig_to_begin=data5,
             time_trig_to_end=data6,
         )
-        return p
 
     def __repr__(self):
-        return (f"<PeakArea max_peak_adc={self.max_peak_adc}, "
-                f"partial_integral={self.partial_integral}, "
-                f"full_integral={self.full_integral}, "
+        return (f"<PeakArea max_peak={self.max_peak}, "
+                f"area_begin_to_max={self.area_begin_to_max}, "
+                f"area_total={self.area_total}, "
                 f"time_trig_to_max={self.time_trig_to_max}, "
                 f"time_trig_to_begin={self.time_trig_to_begin}, "
-                f"time_trig_to_end={self.time_trig_to_end}, "
-                f"status_code={self.status_code}>")
+                f"time_trig_to_end={self.time_trig_to_end}>")
 
 
 @dataclass(slots=True)
@@ -755,6 +657,17 @@ class PeakHeight:
     position: int
     time_ns: int
     height: int
+    height_transport: Optional[int] = None
+
+    @property
+    def tick(self) -> int:
+        """Coarse wire tick, before any sample/lane offset."""
+        return self.time_ns // 4
+
+    @property
+    def sample_time_ns(self) -> int:
+        """Nominal lane-resolved wire time at four 1 ns samples per tick."""
+        return self.time_ns + self.position
 
     @property
     def internal_event_number(self) -> int:
@@ -779,7 +692,8 @@ class PeakHeight:
         return cls(channel=channel,
                    position=header_event.position,
                    time_ns=header_event.time_ns,
-                   height=value_event.height)
+                   height=value_event.height,
+                   height_transport=value_event.transport)
 
     def __repr__(self):
         voltage = convert_voltage(self.height, 3, config.integer_mode) if self.height is not None else "N/A"
