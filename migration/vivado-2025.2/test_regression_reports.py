@@ -33,8 +33,8 @@ class ReportTests(unittest.TestCase):
         log = self.out / "project/uem.runs/synth_1/runme.log"
         log.parent.mkdir(parents=True)
         (self.out / "inputs.tsv").write_text((build.HERE / "inputs.tsv").read_text())
-        self.assertIn("1797535645 : 1797535646", (build.HERE / "build.tcl").read_text())
-        for number, expected in (("1797535646", "PASS"), ("1797535645", "FAIL"),
+        self.assertIn("1797552029 : 1797535646", (build.HERE / "build.tcl").read_text())
+        for number, expected in (("1797535646", "PASS"), ("1797552029", "FAIL"), ("1797535645", "FAIL"),
                                  ("1797534747", "FAIL"), ("1797533579", "FAIL"), ("1797442437", "FAIL")):
             log.write_text(f"Command: synth_design -top {build.TOP} -part xc7k420tffg1156-2 -verbose\n"
                            "Parameter experimental_gate_ack bound to: 1\nParameter use_recycled_v2 bound to: 1\n"
@@ -44,6 +44,8 @@ class ReportTests(unittest.TestCase):
         manifest = self.out / "inputs.tsv"
         manifest.write_text("".join("\t".join(row) + "\n" for row in build.gtx_rows(build.rows())))
         log.write_text(log.read_text().replace("1797442437", "1797535645"))
+        self.status("synthesis", "FAIL")
+        log.write_text(log.read_text().replace("1797535645", "1797552029"))
         self.status("synthesis", "PASS")
         log.write_text(log.read_text().replace("use_sample_replay bound to: 1", "use_sample_replay bound to: 0"))
         self.status("synthesis", "FAIL")

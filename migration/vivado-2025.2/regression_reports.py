@@ -46,7 +46,7 @@ def synthesis(reports):
     elif detector == reset_only:
         build_id = "1797533579"
     elif detector == buffered and any("hdl/uem_replay_ram.vhd" in row for row in manifest):
-        build_id = "1797535645" if any("hdl/uem_cgs.vhd" in row for row in manifest) else "1797535646"
+        build_id = "1797552029" if any("hdl/uem_cgs.vhd" in row for row in manifest) else "1797535646"
     elif detector == buffered:
         build_id = "1797534747"
     else:

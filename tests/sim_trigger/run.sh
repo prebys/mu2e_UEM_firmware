@@ -30,4 +30,4 @@ done
 "$ghdl" -r --std=08 -frelaxed-rules fmc_trigger_tb -guse_recycled_v2=true -gminor=12 \
   -gbuild_id=1797442437 --assert-level=error
 "$ghdl" -r --std=08 -frelaxed-rules fmc_trigger_tb -guse_recycled_v2=true -gminor=14 \
-  -guse_sample_replay=true -gfeatures=1023 -gbuild_id=1797535645 --assert-level=error
+  -guse_sample_replay=true -gfeatures=1023 -gbuild_id=1797552029 --assert-level=error

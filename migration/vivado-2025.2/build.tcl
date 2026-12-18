@@ -27,8 +27,8 @@ proc build {python mode} {
     set_property XPM_LIBRARIES XPM_MEMORY $project
     config_ip_cache -disable_cache
     set design [get_filesets sources_1]
-    # Separate the v29.14 GTX image (6b24379d) from a legacy PHY comparison.
-    set id [expr {$mode eq "gtx" ? 1797535645 : 1797535646}]
+    # v31.0.1 GTX candidate 6b24779d retains the v29.14 register interface.
+    set id [expr {$mode eq "gtx" ? 1797552029 : 1797535646}]
     set_property generic "experimental_gate_ack=true uem_build_id=$id use_recycled_v2=true use_sample_replay=true" $design
     set constraint_set [get_filesets constrs_1]
     set synth [get_runs synth_1]
@@ -191,7 +191,31 @@ proc implement {out reports top mode} {
     launch_runs impl_1 -to_step route_design -jobs 1
     check_run impl_1 route_design
     open_run impl_1
-    if {[llength [get_timing_paths -quiet -delay_type max -max_paths 1 -slack_lesser_than 0]]} {
+    # v31 GTX only. Increase setup pressure during the post-route pass, then
+    # restore the original jitter-only requirement before signoff.
+    if {$mode eq "gtx"} {
+        set adc [get_clocks fmc228_dclkout0_p]
+        if {[llength $adc] != 1 || [get_property PERIOD $adc] != 4.0} {error "expected 4 ns ADC clock"}
+        set query [list get_timing_paths -from $adc -to $adc -delay_type max -max_paths 1]
+        set p [{*}$query]
+        if {[get_property UNCERTAINTY $p] != 0.035} {error "unexpected initial ADC uncertainty"}
+        set baseline [get_property SLACK $p]
+        report_timing_summary -file $reports/before-post-route-opt.rpt
+        set_clock_uncertainty -setup -from $adc -to $adc 0.150
+        if {abs($baseline - [get_property SLACK [{*}$query]] - 0.150) > 0.0011} {
+            error "unexpected ADC setup target"
+        }
+        report_timing_summary -file $reports/margin-target.rpt
+        phys_opt_design -placement_opt -routing_opt -critical_cell_opt -restruct_opt -critical_pin_opt
+        set optimized [get_property SLACK [{*}$query]]
+        set_clock_uncertainty -setup -from $adc -to $adc 0.0
+        set p [{*}$query]
+        if {[get_property REQUIREMENT $p] != 4.0 || [get_property UNCERTAINTY $p] != 0.035 ||
+            abs([get_property SLACK $p] - $optimized - 0.150) > 0.0011} {
+            error "ADC timing not restored"
+        }
+        report_bus_skew -file $reports/bus-skew.rpt
+    } elseif {[llength [get_timing_paths -quiet -delay_type max -max_paths 1 -slack_lesser_than 0]]} {
         report_timing_summary -file $reports/before-post-route-opt.rpt
         phys_opt_design -directive Explore
     }
