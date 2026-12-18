@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from python_analysis.firmware_identity import Firmware, LEGACY, SUPPORTED, sha256, verify_deployment
+from python_analysis.firmware_identity import Firmware, LEGACY, REPLAY_RELEASES, SUPPORTED, sha256, verify_deployment
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -70,6 +70,33 @@ int main(void) { return cmd_ver(1, NULL); }
     def test_header(self):
         self.assertEqual(self.verify().header(), "UEM Firmware: v29.6\nUEM Build ID: 20601b7c\n"
                          "UEM Data Format: 1\nUEM Capabilities: 00000007\n")
+
+    def test_replay_releases_keep_the_board_identity_and_reject_swapped_images(self):
+        self.info.update(uem_firmware="v29.14", uem_data_format=2,
+                         uem_capabilities="000003ff", uem_monitor="1.05")
+        for label, build, other in (("v30.0.0", "6b2472e0", "v31.0.0"),
+                                    ("v31.0.0", "6b24379d", "v30.0.0")):
+            reply = (BANNER.replace("1.03", "1.05") + "\nUEM identity 55454d31 firmware 001d000e "
+                     f"build {build} format 00000002 capabilities 000003ff\n$ ")
+            self.image = self.image.rename(self.path.parent / f"top_fmc228_pcie_{label}.bit")
+            self.receipt = f"{self.image.name}\nBitfile SHA-256: {sha256(self.image)}\n"
+            self.info.update(bitfile=self.image.name, uem_build_id=build)
+            self.assertEqual(REPLAY_RELEASES[label][0], build)
+            with self.assertRaisesRegex(ValueError, "match one v29.14"):
+                self.verify(reply)
+            with patch.dict(REPLAY_RELEASES, {label: (build, sha256(self.image))}):
+                for version in ("v29.14", label):
+                    self.assertEqual(self.verify(reply, uem_firmware=version).version, "v29.14")
+                for old, new in ((build, REPLAY_RELEASES[other][0]), ("000003ff", "000000ff"),
+                                 ("001d000e", "001e0000")):
+                    with self.subTest(label=label, old=old), self.assertRaises(ValueError):
+                        self.verify(reply.replace(old, new))
+                with self.assertRaises(ValueError):
+                    self.verify(reply, uem_firmware=other)
+                self.image = self.image.rename(self.path.parent / f"top_fmc228_pcie_{other}.bit")
+                self.receipt = f"{self.image.name}\nBitfile SHA-256: {sha256(self.image)}\n"
+                with self.assertRaisesRegex(ValueError, "match one v29.14"):
+                    self.verify(reply, bitfile=self.image.name)
 
     def test_bad_manifest(self):
         for key, value in (("uem_firmware", "v29.4"), ("uem_build_id", "00003456"),

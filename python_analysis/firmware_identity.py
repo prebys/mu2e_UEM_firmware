@@ -19,6 +19,7 @@ import re
 # Bit 5 coherent settings, rejection readback and drain-before-close.
 # Bit 6 coordinated peak recovery and cancellation of unpublished packets.
 # Bit 7 simultaneous channel-major RAW4 with the same format 2 peaks.
+# Bits 8 and 9 input-4 replay and continuous addressing across 64 slots.
 SUPPORTED = {
     "v29.6": ("1.03", 1, 0x07),
     "v29.7": ("1.03", 1, 0x0f),
@@ -26,6 +27,13 @@ SUPPORTED = {
     "v29.9": ("1.05", 2, 0x3f),
     "v29.10": ("1.05", 2, 0x7f),
     "v29.11": ("1.05", 2, 0xff),
+    "v29.14": ("1.05", 2, 0x3ff),
+}
+# Both releases report v29.14 on the wire. Bind each download to its exact
+# build and digest, even when a manifest uses the board's version string.
+REPLAY_RELEASES = {
+    "v30.0.0": ("6b2472e0", "5016c6184e43779e392a3adb1305e63c7f991aa2cafe5a2db88229d1e25c47f3"),
+    "v31.0.0": ("6b24379d", "655e4c6fa2096d9fca0ba85b0e22d4ca925e67868711d4b37fc28c0b5664d385"),
 }
 LEGACY = {
     "v29.4": "495104bc2084940561b9619c0d315014ce5f44f4fc2ae98f953cbd63d1d01818",
@@ -89,14 +97,23 @@ def verify_deployment(manifest, receiver, receipt, response):
     info = json.loads(manifest.read_text())
     if not isinstance(info, dict) or not isinstance(info.get("uem_firmware"), str):
         raise ValueError("Invalid firmware manifest")
+    image = info.get("bitfile", "")
     version = info["uem_firmware"]
+    release = next((v for v in REPLAY_RELEASES if image == f"top_fmc228_pcie_{v}.bit"), None)
+    if release and version == release:
+        version = info["uem_firmware"] = "v29.14"
     if version not in SUPPORTED and version not in LEGACY:
         raise ValueError("Unknown firmware version")
-    image = info.get("bitfile", "")
-    if not isinstance(image, str) or not re.fullmatch(
-            rf"top_fmc228_pcie_{re.escape(version)}(?:_[0-9a-f]{{8}})?\.bit", image):
+    if not (release and version == "v29.14") and (not isinstance(image, str) or not re.fullmatch(
+            rf"top_fmc228_pcie_{re.escape(version)}(?:_[0-9a-f]{{8}})?\.bit", image)):
         raise ValueError("Unexpected version or bitfile name")
     digest = sha256(manifest.parent / image)
+    if version == "v29.14":
+        identity = (info.get("uem_build_id"), digest)
+        # Preserve the original v29.14 bench filename for archived deployments.
+        allowed = [REPLAY_RELEASES[release]] if release else REPLAY_RELEASES.values()
+        if identity not in allowed:
+            raise ValueError("Bitfile name, build ID and SHA-256 must match one v29.14 deployment")
     if info.get("bitfile_sha256") != digest or receipt.splitlines() != [image, f"Bitfile SHA-256: {digest}"]:
         raise ValueError("Bitfile checksum or deployment receipt differs from manifest")
     if info.get("receiver_sha256") != sha256(receiver):

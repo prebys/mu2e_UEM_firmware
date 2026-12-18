@@ -2,6 +2,43 @@ This repository documents the Xilinx Vivado project required to run the FPGA in 
 
 For the March 2026 ghost-bunch results and downloadable paper figures, see [Mu2e ghost bunches at IPAC 2026](documentation_texts/ipac2026/README.md).
 
+## Vivado 2016.2 firmware baseline
+
+[Download v30.0.0 and its checksums](https://github.com/prebys/mu2e_UEM_firmware/releases/tag/v30.0.0). This build combines the pipelined peak detector, FIFO recovery, RAW4 and input 4 replay using the original JESD PHY. Replay is disabled by default. This prerelease met constrained timing with 132 ps of setup margin. Live testing of this bitfile remains open. Review the asynchronous FIFO reset and clock crossing warnings in the release notes before hardware qualification.
+
+**Check older downloads by hash.** The initial v30.0.0 download was a Vivado 2025.2 image. That image is now [v31.0.0](https://github.com/prebys/mu2e_UEM_firmware/releases/tag/v31.0.0). Both builds report v29.14, monitor 1.05, data format 2 and capabilities `000003ff`. Distinguish the files by the build ID and SHA-256, even if the name looks correct.
+
+| Release | Vivado | Build ID | Whole-file SHA-256 |
+| --- | --- | --- | --- |
+| v30.0.0 | 2016.2 | `6b2472e0` | `5016c6184e43779e392a3adb1305e63c7f991aa2cafe5a2db88229d1e25c47f3` |
+| v31.0.0 | 2025.2 | `6b24379d` | `655e4c6fa2096d9fca0ba85b0e22d4ca925e67868711d4b37fc28c0b5664d385` |
+
+Use the file and `SHA256SUMS` from the same release. In a deployment manifest set `uem_firmware` to `v29.14`, use the published filename, build ID and source commit from that release, and pin the installed receiver hash. For an older download with build `6b24379d`, use the v31.0.0 release bundle for future deployments. The programming receipt must match the actual image and filename. Preserve existing records of earlier deployments. Captures preserve the identity from the board.
+
+### Reproduce the 2016.2 configuration
+
+Use the v30.0.0 tag in a fresh export of `vivado_project/`. In the temporary XPR only, omit the three `PreStepTclHook` attributes referencing the absent `single_thread_param.tcl`. Leave the scoped monitor ELF, constraints and IP versions intact. With Vivado 2016.2 and a Kintex-7 license, open `project_dir/mu2e_UEM_firmware.xpr`. Before resetting synthesis, set the following generics. The legacy batch script alone uses the defaults.
+
+```tcl
+set build_id [clock seconds]
+set_property generic [list experimental_gate_ack=true uem_build_id=$build_id use_recycled_v2=true use_sample_replay=true] [get_filesets sources_1]
+update_compile_order -fileset sources_1
+```
+
+Use a unique positive 31-bit build ID. Check the routed nets, constrained setup, hold and pulse width, CDC report, 16 replay RAM blocks and scoped monitor before writing the bitstream. A rebuild has its own identity and needs separate verification.
+
+## Offline firmware checks
+
+From the repository root with Python 3, Bash, GHDL and a C compiler, run the project checks and focused simulations below. The [historical reference suite](tests/baseline/README.md) uses an older firmware revision.
+
+```sh
+bash tests/baseline/contracts/run.sh --current
+python3 -B -m unittest discover -s tests
+bash tests/sim_replay/run.sh --rtl-only
+python3 -B tests/sim_replay/depth.py
+python3 -B tests/sim_recycled/run.py --pipelined-v2
+```
+
 For help installing ROOT and Vivado on AlmaLinux, see [this page](documentation_texts/software_installation_tips.md).
 
 The original state of this repository as it was left by Minh on the UEM computer before the recompiling and reformatting can be found in the [original-minh branch](https://github.com/prebys/mu2e_UEM_firmware/tree/original-minh). 

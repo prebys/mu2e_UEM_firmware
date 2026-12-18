@@ -73,6 +73,17 @@ def decoded(data, fields=None, **kwargs):
 
 
 class Raw4Test(unittest.TestCase):
+    def test_replay_capture_uses_the_reported_v29_14_identity(self):
+        for build in ("6b2472e0", "6b24379d"):
+            with self.subTest(build=build):
+                fields = [line.replace("v29.11", "v29.14").replace("29b00001", build)
+                          .replace("000000ff", "000003ff") for line in headers()]
+                _, event, warnings = decoded(frame(), fields)[0]
+                self.assertEqual(warnings, [])
+                self.assertEqual(len(event.sub_events[0].raw_windows), 4)
+                with self.assertRaises(CaptureError):
+                    decoded(frame(), [line.replace("000003ff", "000000ff") for line in fields])
+
     def test_firmware_and_required_metadata(self):
         identity = Firmware.from_monitor(MONITOR)
         self.assertEqual((identity.version, identity.monitor, identity.data_format, identity.capabilities),

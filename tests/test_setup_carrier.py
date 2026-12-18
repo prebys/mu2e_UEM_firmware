@@ -302,6 +302,21 @@ class RawFourTest(unittest.TestCase):
         self.assertEqual(disabled, p.RawCaptureSettings(False, 0, 0, 1))
         self.assertNotIn("Raw ADC Channel Mask", disabled.metadata())
 
+    def test_replay_releases_require_known_identity_before_writing(self):
+        reply = (self.VERSION.replace("001d000b", "001d000e").replace("00123456", "6b24379d")
+                 .replace("000000ff", "000003ff"))
+        for bad in (reply * 2, reply.replace("6b24379d", "6b24379e"),
+                    reply.replace("000003ff", "000000ff"), reply.replace("001d000e", "001d000b")):
+            self.board.version = bad
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                self.arm()
+        self.assertFalse(self.writes())
+        for build in ("6b2472e0", "6b24379d"):
+            self.board.version = reply.replace("6b24379d", build)
+            self.board.commands.clear()
+            self.arm()
+            self.assertEqual(self.writes()[-1], "poke cf00009c 11")
+
     def test_identity_and_idle_required_before_any_write(self):
         for bad in ("", self.VERSION * 2, self.VERSION.replace("1.05", "1.04"),
                     self.VERSION.replace("001d000b", "001d000a"), self.VERSION.replace("000000ff", "0000007f"),
