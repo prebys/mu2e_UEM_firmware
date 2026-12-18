@@ -116,10 +116,10 @@ def _require_raw4(command):
         version, build, flags = builds[0]
         if (version, flags) == ("001d000b", "000000ff") and 0 < int(build, 16) <= 0x7fffffff:
             return
-        # Both releases report v29.14. This standalone helper cannot import the decoder.
-        if (version, flags) == ("001d000e", "000003ff") and build in ("6b2472e0", "6b24379d"):
+        # These builds report v29.14. This standalone helper cannot import the decoder.
+        if (version, flags) == ("001d000e", "000003ff") and build in ("6b2472e0", "6b24379d", "6b24779d"):
             return
-    raise RuntimeError("RAW4 requires verified v29.11, v30.0.0 or v31.0.0 firmware and monitor 1.05")
+    raise RuntimeError("RAW4 requires verified v29.11, v30.0.0, v31.0.0 or v31.0.1 firmware and monitor 1.05")
 
 
 def _read_raw_control(command):

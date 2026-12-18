@@ -74,7 +74,7 @@ def decoded(data, fields=None, **kwargs):
 
 class Raw4Test(unittest.TestCase):
     def test_replay_capture_uses_the_reported_v29_14_identity(self):
-        for build in ("6b2472e0", "6b24379d"):
+        for build in ("6b2472e0", "6b24379d", "6b24779d"):
             with self.subTest(build=build):
                 fields = [line.replace("v29.11", "v29.14").replace("29b00001", build)
                           .replace("000000ff", "000003ff") for line in headers()]

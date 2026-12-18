@@ -1,4 +1,12 @@
-# UEM v31.0.0 on Vivado 2025.2
+# UEM v31.0.1 on Vivado 2025.2
+
+The `--gtx` recipe on `main` selects build `6b24779d`. The 76 staged inputs match v31.0.0, including HDL, constraints, IP and monitor. The build ID and the [post-route optimization](build.tcl) changed. The selected image was used for RF-triggered acquisition on AMC502B. Its SHA-256 is `360d62f65482c8af0c5d97a1f436c75424e910afec275c2e389e024944ff73ea`. Keep v29.14 in the data headers.
+
+For this image, the GTX pass increased setup margin from 6 ps to 152 ps on the same routed design. Final hold and pulse-width margins were 37 ps and 125 ps. All 54,195 routable nets completed. The worst setup path ran from ADC1 lane 0 to the training timer. Review clock crossings and timing coverage separately. The report still contains 3,165 critical CDC findings and an unconstrained I²C endpoint.
+
+For the earlier build or its archived report checks, use the `v31.0.0` tag. The synthesis checker expects the ID of the selected recipe. Recheck each new route even if its inputs are identical.
+
+## v31.0.0 baseline
 
 The [v31.0.0 release](https://github.com/prebys/mu2e_UEM_firmware/releases/tag/v31.0.0) packages the bench-tested v29.14 image without recompiling it. Use v29.14 when comparing hardware readback and captured data.
 
@@ -29,7 +37,9 @@ The native path applies [the training patch](gtx-rx/training.patch) to verified 
 
 The v30.0.0 and v31.0.0 source projects share the LED exception `set_false_path -to [get_ports {nuled[*]}]`. Internal state-machine paths remain timed. For the original 2025.2 compilation the launcher applied this exception during staging. Moving it into the source XDC preserves the exact staged timing file. The upgraded Ethernet IP still requires the PCS clock retargeting option.
 
-`--retarget-pcs-clock` translates four pin references in the staged XDC to the corresponding 125 MHz MMCM output in PCS/PMA 17.0. The PCS clock periods and clock groups are unchanged. If routed setup slack is negative, one physical optimization pass runs under the same constraints.
+`--retarget-pcs-clock` translates four pin references in the staged XDC to the corresponding 125 MHz MMCM output in PCS/PMA 17.0. The PCS clock periods and clock groups are unchanged.
+
+For GTX, compare `reports/before-post-route-opt.rpt` with `reports/timing.rpt`. The launcher adds 150 ps of intra-ADC setup uncertainty for one physical optimization pass, even when raw setup slack is positive. It checks that the 4 ns requirement and 35 ps effective uncertainty are restored before final reporting. The intermediate `margin-target.rpt` uses the tighter target. Other receiver modes retain the original conditional Explore pass.
 
 The eight undriven AMC transmit outputs for lanes 4-7 are commented out in [the top-level port list](../../vivado_project/src/hdl/top_fmc228_pcie.vhd). Lane 0 Ethernet, receive declarations and the PLL reset are unchanged. The 2025.2 launcher no longer needs the post-route port removal script or its `--trim-unused-amc-tx` option. To use these lanes in a new design, check the AMC502 variant and backplane routing, implement the PCIe or XAUI transceivers, and verify pin and reference clock assignments. The legacy `pins_xaui.xdc` is outside the active constraint set.
 

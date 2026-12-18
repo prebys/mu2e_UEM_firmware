@@ -34,14 +34,14 @@ before adjusting the window or peak quotas. The image rejects enabling when
 This leaves 64 words for framing and reader latency under the 8,160-byte UDP
 payload limit.
 
-## Simultaneous RAW4 on v29.11, v30.0.0 and v31.0.0
+## Simultaneous RAW4 on v29.11, v30.0.0, v31.0.0 and v31.0.1
 
 This opt-in mode takes one common window from ADCs 0, 1, 2 and 3 on the
 same accepted gate. All four banks advance on the same valid write edge.
 There is no pretrigger buffer. The input causing fast detect can be any
 enabled channel. Trigger selection does not change the four recorded channels.
 
-All three releases use monitor 1.05 and format 2. Verify the board response
+All four images use monitor 1.05 and format 2. Verify the board response
 before enabling all four channels.
 
 | Release | Firmware register | Build ID | Capabilities |
@@ -49,6 +49,7 @@ before enabling all four channels.
 | v29.11 | `001d000b` | Assigned, nonzero | `000000ff` |
 | v30.0.0 | `001d000e` (v29.14) | `6b2472e0` | `000003ff` |
 | v31.0.0 | `001d000e` (v29.14) | `6b24379d` | `000003ff` |
+| v31.0.1 | `001d000e` (v29.14) | `6b24779d` | `000003ff` |
 
 The RAW1 register signature alone cannot identify this feature.
 While idle with the receiver closed, disarm raw capture and choose the

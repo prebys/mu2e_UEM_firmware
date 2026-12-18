@@ -6,7 +6,7 @@ For the March 2026 ghost-bunch results and downloadable paper figures, see [Mu2e
 
 [Download v31.0.0](https://github.com/prebys/mu2e_UEM_firmware/releases/tag/v31.0.0) · [Compare v30.0.0 with v31.0.0](https://github.com/prebys/mu2e_UEM_firmware/compare/v30.0.0...v31.0.0) · [Build and test instructions](migration/vivado-2025.2/README.md)
 
-The 2025.2 build uses a native eight-lane GTX receiver and updated IP. It keeps the v30 application logic, including the detector, replay memory, trigger and FIFO recovery. The AMC502B completed 36 signal-generator acquisitions with the live ADC. On-board replay and beam operation remain untested. Routed setup passed by 2 ps.
+The GTX build on `main` is [v31.0.1](migration/vivado-2025.2/README.md). It keeps the v31.0.0 HDL and changes the build ID and post-route optimization. Build `6b24779d` passed constrained setup by 152 ps and was used for RF-triggered data taking. The downloadable v31.0.0 build `6b24379d` passed by 2 ps and completed 36 signal-generator acquisitions. Both use a native eight-lane GTX receiver. On-board replay remains unverified.
 
 To run the full offline migration checks, choose an unused output directory outside the checkout and run `python3 -B migration/vivado-2025.2/regression.py offline /var/tmp/uem-regression`.
 
@@ -14,12 +14,13 @@ To run the full offline migration checks, choose an unused output directory outs
 
 [Download v30.0.0 and its checksums](https://github.com/prebys/mu2e_UEM_firmware/releases/tag/v30.0.0). This build combines the pipelined peak detector, FIFO recovery, RAW4 and input 4 replay using the original JESD PHY. Replay is disabled by default. This prerelease met constrained timing with 132 ps of setup margin. Live testing of this bitfile remains open. Review the asynchronous FIFO reset and clock crossing warnings in the release notes before hardware qualification.
 
-**Check older downloads by hash.** The initial v30.0.0 download was a Vivado 2025.2 image. That image is now [v31.0.0](https://github.com/prebys/mu2e_UEM_firmware/releases/tag/v31.0.0). Both builds report v29.14, monitor 1.05, data format 2 and capabilities `000003ff`. Distinguish the files by the build ID and SHA-256, even if the name looks correct.
+**Check older downloads by hash.** The initial v30.0.0 download was a Vivado 2025.2 image. That image is now [v31.0.0](https://github.com/prebys/mu2e_UEM_firmware/releases/tag/v31.0.0). All three images report v29.14, monitor 1.05, data format 2 and capabilities `000003ff`. Distinguish the files by the build ID and SHA-256, even if the name looks correct.
 
-| Release | Vivado | Build ID | Whole-file SHA-256 |
+| Image | Vivado | Build ID | Whole-file SHA-256 |
 | --- | --- | --- | --- |
 | v30.0.0 | 2016.2 | `6b2472e0` | `5016c6184e43779e392a3adb1305e63c7f991aa2cafe5a2db88229d1e25c47f3` |
 | v31.0.0 | 2025.2 | `6b24379d` | `655e4c6fa2096d9fca0ba85b0e22d4ca925e67868711d4b37fc28c0b5664d385` |
+| v31.0.1 | 2025.2 | `6b24779d` | `360d62f65482c8af0c5d97a1f436c75424e910afec275c2e389e024944ff73ea` |
 
 Use the file and `SHA256SUMS` from the same release. In a deployment manifest set `uem_firmware` to `v29.14`, use the published filename, build ID and source commit from that release, and pin the installed receiver hash. For an older download with build `6b24379d`, use the v31.0.0 release bundle for future deployments. The programming receipt must match the actual image and filename. Preserve existing records of earlier deployments. Captures preserve the identity from the board.
 

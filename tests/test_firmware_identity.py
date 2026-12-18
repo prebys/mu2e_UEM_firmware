@@ -75,7 +75,8 @@ int main(void) { return cmd_ver(1, NULL); }
         self.info.update(uem_firmware="v29.14", uem_data_format=2,
                          uem_capabilities="000003ff", uem_monitor="1.05")
         for label, build, other in (("v30.0.0", "6b2472e0", "v31.0.0"),
-                                    ("v31.0.0", "6b24379d", "v30.0.0")):
+                                    ("v31.0.0", "6b24379d", "v31.0.1"),
+                                    ("v31.0.1", "6b24779d", "v31.0.0")):
             reply = (BANNER.replace("1.03", "1.05") + "\nUEM identity 55454d31 firmware 001d000e "
                      f"build {build} format 00000002 capabilities 000003ff\n$ ")
             self.image = self.image.rename(self.path.parent / f"top_fmc228_pcie_{label}.bit")

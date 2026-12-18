@@ -72,7 +72,7 @@ For closed files use [CaptureSettings](capture_file.py) and consume
 `decoded_events` through the end of the file. RAW4 requires format 2,
 an assigned build and a bitfile SHA-256. The accepted firmware and capability
 pairs are v29.11 with `000000ff` and v29.14 with `000003ff`. The latter is
-the identity reported by both v30.0.0 and v31.0.0. Use the build ID and
+the identity reported by v30.0.0, v31.0.0 and v31.0.1. Use the build ID and
 SHA-256 to distinguish them. The header must include `Raw ADC Enabled` 1, `Raw ADC Channel` 0, `Raw ADC Channel Mask` 15,
 `Raw ADC First Tick`, requested `Raw ADC Groups` per ADC and `Raw Data Length`
 equal to that request minus one. RAW1 omits the mask. The low-level

@@ -29,11 +29,12 @@ SUPPORTED = {
     "v29.11": ("1.05", 2, 0xff),
     "v29.14": ("1.05", 2, 0x3ff),
 }
-# Both releases report v29.14 on the wire. Bind each download to its exact
+# These images report v29.14 on the wire. Bind each one to its exact
 # build and digest, even when a manifest uses the board's version string.
 REPLAY_RELEASES = {
     "v30.0.0": ("6b2472e0", "5016c6184e43779e392a3adb1305e63c7f991aa2cafe5a2db88229d1e25c47f3"),
     "v31.0.0": ("6b24379d", "655e4c6fa2096d9fca0ba85b0e22d4ca925e67868711d4b37fc28c0b5664d385"),
+    "v31.0.1": ("6b24779d", "360d62f65482c8af0c5d97a1f436c75424e910afec275c2e389e024944ff73ea"),
 }
 LEGACY = {
     "v29.4": "495104bc2084940561b9619c0d315014ce5f44f4fc2ae98f953cbd63d1d01818",
